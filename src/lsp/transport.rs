@@ -29,8 +29,8 @@ where
 {
     // Serialize first, because the header needs the exact *byte* length of the
     // body. `to_vec` gives bytes (not a String) — Content-Length counts bytes.
-    let body = serde_json::to_vec(message)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let body =
+        serde_json::to_vec(message).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
 
     // `\r\n\r\n`: one CRLF ends the header line, the second is the blank line that
     // separates headers from body. LSP inherits this framing from HTTP.
@@ -111,7 +111,10 @@ where
     // A frame with no Content-Length is malformed — we can't know where the body
     // ends, so we can't safely read on.
     let len = content_length.ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidData, "frame had no Content-Length header")
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "frame had no Content-Length header",
+        )
     })?;
 
     // --- 2. Read exactly `len` bytes of body. ---
@@ -122,8 +125,8 @@ where
     reader.read_exact(&mut body).await?;
 
     // --- 3. Parse those bytes as one JSON value. ---
-    let value = serde_json::from_slice(&body)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let value =
+        serde_json::from_slice(&body).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     Ok(Some(value))
 }
 

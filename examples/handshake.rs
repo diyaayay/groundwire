@@ -1,4 +1,3 @@
-
 //! Proof of life: spawn `rust-analyzer`, complete the `initialize` handshake,
 //! and print the raw `initialize` result. This is Phase 1b of the roadmap — the
 //! first time our framing drives a *real* language server instead of a test
