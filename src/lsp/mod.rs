@@ -6,7 +6,9 @@
 //!
 //! Layers, bottom to top (added phase by phase):
 //! - [`transport`] — frame JSON-RPC messages over a child process's stdio.  (Phase 1)
-//! - `client`    — correlate requests with responses; route notifications.  (Phase 2)
-//! - `lifecycle` — the initialize → ready state machine.                    (Phase 2)
+//! - [`client`]    — correlate requests with responses; route notifications. (Phase 2)
+//! - [`lifecycle`] — the initialize → ready state machine.                   (Phase 2)
 
+pub mod client;
+pub mod lifecycle;
 pub mod transport;
