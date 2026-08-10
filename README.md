@@ -30,34 +30,45 @@ lands only once it works against a real language server, not as an empty stub.
 | Layer | What it does | State |
 | --- | --- | --- |
 | `lsp::transport` | `Content-Length` JSON-RPC framing over async byte streams | **done**, unit-tested |
-| `examples/handshake` | Spawn rust-analyzer, complete the `initialize` handshake, print its capabilities | **done**, runs against real rust-analyzer |
-| `lsp::client` | Request/response correlation + notification routing (the actor task) | next |
-| `lsp::lifecycle` | `initialize → ready` state machine, indexing-readiness detection | next |
-| `mcp` | MCP server + the code-navigation tools | planned |
+| `lsp::client` | Request/response correlation + notification routing (the actor task) | **done** |
+| `lsp::lifecycle` | `initialize → ready` state machine, indexing-readiness detection | **done** |
+| `examples/definition` | End-to-end: wait for indexing, then resolve a real `textDocument/definition` | **done**, runs against real rust-analyzer |
+| `mcp` | MCP server + the code-navigation tools | next |
 | `format` | LSP results → compact, token-efficient text | planned |
 
-The interesting problem lives in the two "next" rows. A language server is not
-ready the moment it starts — rust-analyzer indexes the workspace first, and a
-query sent too early returns wrong or empty results. Detecting readiness *for
-real* (via the server's own `$/progress` signals, not a fixed `sleep`) is the
-part that makes the answers trustworthy.
+The hard part is done: a language server is not ready the moment it starts —
+rust-analyzer indexes the workspace first, and a query sent too early returns
+wrong or empty results. groundwire detects readiness *for real*, by watching the
+server's own `$/progress` stream for the indexing pass to finish — never a fixed
+`sleep`. That's the foundation every tool builds on.
 
-## Try the handshake
+## Try it
 
 Requires a recent Rust toolchain and `rust-analyzer` on your `PATH`.
 
 ```sh
-# Runs rust-analyzer against this very crate and prints the initialize result.
-cargo run --example handshake
+# Waits for indexing, then asks "where is `write_message` defined?" — pointing at
+# a call site in src/lsp/client.rs — and resolves it to the definition.
+cargo run --example definition
 ```
 
-You should see rust-analyzer's advertised capabilities as pretty-printed JSON —
-`definitionProvider`, `referencesProvider`, `hoverProvider`, and friends. Those
-are the capabilities the later tools are built on.
+```text
+? asking: what is defined at src/lsp/client.rs:178:13
+… initializing rust-analyzer and waiting for indexing (no fixed sleep) …
+✓ server ready
+
+→ `write_message` is defined at:
+    src/lsp/transport.rs:26:14
+```
+
+That resolution is *semantic*: it jumps from a call site to the one true
+definition, across files — something `grep` cannot do. There's also a smaller
+proof-of-life that just completes the handshake and prints capabilities:
 
 ```sh
-cargo test     # framing round-trip + boundary tests
-cargo build    # the whole crate
+cargo run --example handshake   # initialize handshake only
+cargo test                      # framing round-trip + boundary tests
+cargo build                     # the whole crate
 ```
 
 ## Design principles
@@ -83,8 +94,11 @@ src/
   lsp/
     mod.rs
     transport.rs    Content-Length framing (read_message / write_message)
+    client.rs       the actor: request/response correlation + notification routing
+    lifecycle.rs    initialize → ready state machine (indexing readiness via $/progress)
 examples/
-  handshake.rs      Phase-1 proof of life against real rust-analyzer
+  handshake.rs      proof of life: the initialize handshake
+  definition.rs     end-to-end: wait for indexing, resolve a real definition
 ```
 
 ## Built with
