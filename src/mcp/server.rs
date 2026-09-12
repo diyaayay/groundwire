@@ -16,14 +16,26 @@
 //! - `#[tool_handler]` on `impl ServerHandler` wires `tools/list` and `tools/call`
 //!   to that router automatically — so we only hand-write `get_info`.
 //!
-//! This checkpoint stands the server up with **one tool whose body is a stub**.
-//! Wiring it to the live LSP client is the next checkpoint — one new thing at a
-//! time (the `rmcp` API here; the integration next).
+//! ## Sharing the LSP client
+//!
+//! The server holds an [`Arc<Client>`]. That works *without a `Mutex`* because of a
+//! decision made back in `client.rs`: `request`/`notify` take `&self` (the mutable
+//! bits — stdin, the pending map — are behind the client's own internal locks). So
+//! many concurrent `tools/call`s can share one client and one rust-analyzer safely,
+//! each request correlated by id. The client's *`&mut self`* method
+//! (`next_notification`) is only used once, during startup lifecycle, before we
+//! wrap it in the `Arc` — so it never collides with the shared tool path.
+
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerInfo};
 use rmcp::{ErrorData, ServerHandler, schemars, tool, tool_handler, tool_router};
 use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::lsp::client::Client;
 
 /// Arguments for [`GroundwireServer::find_definition`].
 ///
@@ -41,19 +53,21 @@ pub struct FindDefinitionParams {
     pub character: u32,
 }
 
-/// The groundwire MCP server.
+/// The groundwire MCP server: a warm, shared handle to a ready language server.
 ///
-/// A unit struct for now — the next checkpoint gives it a warm LSP [`Client`] to
-/// drive. It stays cheap to `Clone` because `rmcp` may clone the handler per
-/// connection.
-///
-/// [`Client`]: crate::lsp::client::Client
-#[derive(Clone, Default)]
-pub struct GroundwireServer;
+/// Cheap to `Clone` (an `Arc` bump + a `PathBuf`), which matters because `rmcp` may
+/// clone the handler per connection.
+#[derive(Clone)]
+pub struct GroundwireServer {
+    /// A rust-analyzer that has already finished indexing (see `main.rs`).
+    client: Arc<Client>,
+    /// The workspace root, for resolving relative paths and building `file://` URIs.
+    root: PathBuf,
+}
 
 impl GroundwireServer {
-    pub fn new() -> Self {
-        Self
+    pub fn new(client: Arc<Client>, root: PathBuf) -> Self {
+        Self { client, root }
     }
 }
 
@@ -71,14 +85,84 @@ impl GroundwireServer {
         &self,
         Parameters(params): Parameters<FindDefinitionParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        // STUB — not wired to rust-analyzer yet (next checkpoint). We echo the
-        // request so we can prove the tool is reachable end-to-end from the agent.
-        let message = format!(
-            "find_definition is not wired to rust-analyzer yet.\n\
-             received: {}:{}:{}",
-            params.file_path, params.line, params.character
-        );
-        Ok(CallToolResult::success(vec![ContentBlock::text(message)]))
+        let absolute = self.root.join(&params.file_path);
+        let source = std::fs::read_to_string(&absolute).map_err(|e| {
+            ErrorData::invalid_params(format!("cannot read {}: {e}", params.file_path), None)
+        })?;
+        let file_uri = format!("file://{}", absolute.display());
+
+        // Tell the server the file's current contents. Sending it every call keeps us
+        // correct even if the on-disk file changed since indexing.
+        self.client
+            .notify(
+                "textDocument/didOpen",
+                json!({
+                    "textDocument": {
+                        "uri": file_uri,
+                        "languageId": "rust",
+                        "version": 1,
+                        "text": source,
+                    }
+                }),
+            )
+            .await
+            .map_err(|e| ErrorData::internal_error(format!("didOpen failed: {e}"), None))?;
+
+        // LSP positions are zero-based; our tool takes friendlier 1-based coordinates.
+        let result = self
+            .client
+            .request(
+                "textDocument/definition",
+                json!({
+                    "textDocument": { "uri": file_uri },
+                    "position": {
+                        "line": params.line.saturating_sub(1),
+                        "character": params.character.saturating_sub(1),
+                    }
+                }),
+            )
+            .await
+            .map_err(|e| {
+                ErrorData::internal_error(format!("definition query failed: {e}"), None)
+            })?;
+
+        let answer = match first_location(&result) {
+            Some(location) => self.render_location(location),
+            None => "No definition found at that position.".to_string(),
+        };
+        Ok(CallToolResult::success(vec![ContentBlock::text(answer)]))
+    }
+}
+
+impl GroundwireServer {
+    /// Render one LSP `Location` as a compact, agent-friendly `path:line:col`, with
+    /// the path made relative to the workspace root when possible.
+    fn render_location(&self, location: &Value) -> String {
+        let uri = location["uri"].as_str().unwrap_or("<unknown>");
+        let line = location["range"]["start"]["line"].as_u64().unwrap_or(0) + 1;
+        let column = location["range"]["start"]["character"]
+            .as_u64()
+            .unwrap_or(0)
+            + 1;
+
+        let path = uri.strip_prefix("file://").unwrap_or(uri);
+        let relative = self
+            .root
+            .to_str()
+            .and_then(|root| path.strip_prefix(&format!("{root}/")))
+            .unwrap_or(path);
+
+        format!("{relative}:{line}:{column}")
+    }
+}
+
+/// A definition response is either a single `Location` or an array of them (or
+/// `null`). Return the first, whichever shape it took.
+fn first_location(result: &Value) -> Option<&Value> {
+    match result {
+        Value::Array(items) => items.first(),
+        Value::Object(_) => Some(result),
+        _ => None,
     }
 }
 

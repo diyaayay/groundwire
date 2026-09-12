@@ -8,10 +8,16 @@
 //!   2. The process is a long-lived server: start, serve tools over stdio, and
 //!      run until the client (Claude Code) disconnects.
 
-use anyhow::Result;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use groundwire::lsp::client::Client;
+use groundwire::lsp::lifecycle;
 use groundwire::mcp::GroundwireServer;
 use rmcp::ServiceExt;
 use rmcp::transport::stdio;
+use tokio::process::Command;
 use tracing_subscriber::EnvFilter;
 
 // `#[tokio::main]` turns this `async fn` into a normal `fn main` that spins up the
@@ -32,11 +38,28 @@ async fn main() -> Result<()> {
 
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "groundwire starting");
 
+    // Bring rust-analyzer up and index the workspace ONCE, before we start serving.
+    // A warm, already-indexed server means tool calls answer immediately instead of
+    // racing the indexer. (Trade-off: MCP connect is delayed until indexing finishes;
+    // lazy/background init for large workspaces is a later robustness refinement.)
+    let root = std::env::current_dir()?;
+    let root_uri = format!("file://{}", root.display());
+
+    tracing::info!("starting rust-analyzer and waiting for it to index the workspace…");
+    let mut client = Client::spawn(Command::new("rust-analyzer"))?;
+    lifecycle::initialize(&mut client, &root_uri, Duration::from_secs(120))
+        .await
+        .context("rust-analyzer never became ready")?;
+    tracing::info!("rust-analyzer ready — serving MCP");
+
+    // Now share it read-only across tool calls (see `mcp::server` for why no Mutex).
+    let client = Arc::new(client);
+
     // Serve MCP over stdio: `stdio()` is (stdin, stdout); `.serve()` runs the
     // `initialize` handshake and returns once connected; `.waiting()` blocks until
     // the client (Claude Code) disconnects. stdout now belongs to the protocol —
     // which is exactly why every log line above goes to stderr.
-    let service = GroundwireServer::new().serve(stdio()).await?;
+    let service = GroundwireServer::new(client, root).serve(stdio()).await?;
     service.waiting().await?;
 
     Ok(())
