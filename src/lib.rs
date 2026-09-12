@@ -31,3 +31,4 @@
 
 // Modules are declared here as we build them.
 pub mod lsp;
+pub mod mcp;

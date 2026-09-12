@@ -9,6 +9,9 @@
 //!      run until the client (Claude Code) disconnects.
 
 use anyhow::Result;
+use groundwire::mcp::GroundwireServer;
+use rmcp::ServiceExt;
+use rmcp::transport::stdio;
 use tracing_subscriber::EnvFilter;
 
 // `#[tokio::main]` turns this `async fn` into a normal `fn main` that spins up the
@@ -29,10 +32,12 @@ async fn main() -> Result<()> {
 
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "groundwire starting");
 
-    // The MCP server will start here once it's built (Phase 3):
-    //     groundwire::mcp::serve_stdio().await?;
-    // For now this just proves the async runtime + logging pipeline work.
-    tracing::warn!("no MCP server wired yet — scaffold only");
+    // Serve MCP over stdio: `stdio()` is (stdin, stdout); `.serve()` runs the
+    // `initialize` handshake and returns once connected; `.waiting()` blocks until
+    // the client (Claude Code) disconnects. stdout now belongs to the protocol —
+    // which is exactly why every log line above goes to stderr.
+    let service = GroundwireServer::new().serve(stdio()).await?;
+    service.waiting().await?;
 
     Ok(())
 }
