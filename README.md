@@ -69,6 +69,10 @@ That is "where is `GroundwireServer` — used here in `main.rs` — actually
 defined?" answered with its definition, *across modules*. It's semantic: a jump
 from a use site to the one true definition, which `grep` cannot do.
 
+![groundwire's find_definition called from the MCP Inspector, resolving a symbol to its definition across files](docs/demo_mcp.png)
+
+*Verified with the [MCP Inspector](https://github.com/modelcontextprotocol/inspector): groundwire connected as an MCP server (left), the `find_definition` call and its `src/mcp/server.rs:61:12` result (center).*
+
 ### As standalone examples (no agent needed)
 
 ```sh
