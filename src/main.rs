@@ -52,7 +52,10 @@ async fn main() -> Result<()> {
         .context("rust-analyzer never became ready")?;
     tracing::info!("rust-analyzer ready — serving MCP");
 
-    // Now share it read-only across tool calls (see `mcp::server` for why no Mutex).
+    // Readiness was the last time we needed to read the notification stream. Hand it
+    // to a background drainer so it can't grow unbounded over a long-lived session,
+    // then share the client read-only across tool calls (see `mcp::server` — no Mutex).
+    client.drain_notifications();
     let client = Arc::new(client);
 
     // Serve MCP over stdio: `stdio()` is (stdin, stdout); `.serve()` runs the

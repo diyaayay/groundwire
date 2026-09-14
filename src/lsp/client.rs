@@ -87,10 +87,13 @@ pub struct Client {
     /// ever blocking.
     next_id: AtomicI64,
 
-    /// The receiving end of the notification stream the reader task feeds. Draining
-    /// it needs `&mut self` (an `mpsc` receiver is single-consumer), which is why
+    /// The receiving end of the notification stream, in an `Option` so it can be
+    /// handed off to a background drainer (see [`drain_notifications`]). Reading it
+    /// needs `&mut self` (an `mpsc` receiver is single-consumer), which is why
     /// [`next_notification`](Client::next_notification) takes `&mut self`.
-    notifications: mpsc::UnboundedReceiver<Value>,
+    ///
+    /// [`drain_notifications`]: Client::drain_notifications
+    notifications: Option<mpsc::UnboundedReceiver<Value>>,
 
     /// The child process handle, kept so we can [`kill`](Client::kill) it. We also
     /// set `kill_on_drop`, so a dropped `Client` doesn't leak a rust-analyzer.
@@ -145,7 +148,7 @@ impl Client {
             stdin: Mutex::new(stdin),
             pending,
             next_id: AtomicI64::new(1),
-            notifications: notif_rx,
+            notifications: Some(notif_rx),
             child,
             _reader: reader,
         })
@@ -235,7 +238,25 @@ impl Client {
     /// no more messages will ever come. This is what [`lifecycle`](super) will loop
     /// on, watching for the `$/progress` that says "indexing done".
     pub async fn next_notification(&mut self) -> Option<Value> {
-        self.notifications.recv().await
+        match self.notifications.as_mut() {
+            Some(receiver) => receiver.recv().await,
+            None => None,
+        }
+    }
+
+    /// Hand the notification stream to a background task that drains and discards it.
+    ///
+    /// During startup we read notifications to detect readiness. Afterwards nobody
+    /// consumes them — yet the server keeps sending diagnostics and progress, and the
+    /// unbounded channel would otherwise grow without bound over a long-lived session.
+    /// This spawns a task that discards them, keeping a shared, long-lived client
+    /// bounded. After calling it, [`next_notification`](Client::next_notification)
+    /// returns `None`. (A future diagnostics tool would *route* these instead of
+    /// discarding them.)
+    pub fn drain_notifications(&mut self) {
+        if let Some(mut receiver) = self.notifications.take() {
+            tokio::spawn(async move { while receiver.recv().await.is_some() {} });
+        }
     }
 
     /// Terminate the language server process.
