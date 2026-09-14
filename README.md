@@ -1,5 +1,7 @@
 # groundwire
 
+[![CI](https://github.com/diyaayay/groundwire/actions/workflows/ci.yml/badge.svg)](https://github.com/diyaayay/groundwire/actions/workflows/ci.yml)
+
 A correctness-first, token-efficient **LSP → MCP bridge**, written in async Rust.
 
 Coding agents read code well but *navigate* it poorly. Questions like "who calls
