@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -26,7 +26,16 @@ use crate::lsp::transport::{read_message, write_message};
 /// Requests awaiting a response, keyed by id. Shared with the reader task.
 ///
 /// A std mutex is enough because the lock is never held across an `.await`.
-type Pending = Arc<StdMutex<HashMap<i64, oneshot::Sender<Value>>>>;
+type Pending = Arc<StdMutex<Waiters>>;
+
+type Waiters = HashMap<i64, oneshot::Sender<Value>>;
+
+/// Every critical section is a single map operation, so the map is still
+/// consistent if a holder panicked. Recovering from poison keeps one panic from
+/// turning into a panic in every later request.
+fn lock(pending: &StdMutex<Waiters>) -> MutexGuard<'_, Waiters> {
+    pending.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Boxed so the same `Client` runs over a child's stdin or an in-memory pipe.
 type Writer = Box<dyn AsyncWrite + Send + Unpin>;
@@ -119,7 +128,7 @@ impl Client {
 
         // Register before sending. Otherwise a fast server could answer before the
         // entry exists and the reader would drop the response as unmatched.
-        self.pending.lock().unwrap().insert(id, tx);
+        lock(&self.pending).insert(id, tx);
 
         let request = json!({
             "jsonrpc": "2.0",
@@ -227,7 +236,7 @@ async fn reader_loop<R>(
                 if is_response {
                     let id = message.get("id").and_then(Value::as_i64);
                     if let Some(id) = id
-                        && let Some(tx) = pending.lock().unwrap().remove(&id)
+                        && let Some(tx) = lock(&pending).remove(&id)
                     {
                         // A send error means the caller gave up waiting.
                         let _ = tx.send(message);
