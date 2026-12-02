@@ -249,3 +249,94 @@ async fn reader_loop<R>(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use serde_json::json;
+    use tokio::time::timeout;
+
+    use crate::lsp::testing::connect;
+
+    const LIMIT: Duration = Duration::from_secs(5);
+
+    /// Bound a future so a routing bug fails the test instead of hanging it.
+    async fn within<F: Future>(future: F) -> F::Output {
+        timeout(LIMIT, future).await.expect("timed out")
+    }
+
+    #[tokio::test]
+    async fn responses_are_matched_by_id_not_by_arrival_order() {
+        let (client, mut server) = connect();
+        let client = Arc::new(client);
+
+        let first = tokio::spawn({
+            let client = client.clone();
+            async move { client.request("first", json!({})).await }
+        });
+        let second = tokio::spawn({
+            let client = client.clone();
+            async move { client.request("second", json!({})).await }
+        });
+
+        // Answer in the opposite order to arrival, echoing each method as its result.
+        let earlier = within(server.recv()).await;
+        let later = within(server.recv()).await;
+        server.reply(&later, later["method"].clone()).await;
+        server.reply(&earlier, earlier["method"].clone()).await;
+
+        assert_eq!(within(first).await.unwrap().unwrap(), json!("first"));
+        assert_eq!(within(second).await.unwrap().unwrap(), json!("second"));
+    }
+
+    #[tokio::test]
+    async fn interleaved_server_messages_do_not_disturb_a_pending_request() {
+        let (mut client, mut server) = connect();
+
+        let script = async {
+            let request = server.recv().await;
+            server.notify("$/progress", json!({ "token": "t" })).await;
+            server
+                .send(json!({
+                    "jsonrpc": "2.0",
+                    "id": 99,
+                    "method": "window/workDoneProgress/create",
+                    "params": { "token": "t" }
+                }))
+                .await;
+            server.reply(&request, json!("answer")).await;
+        };
+        let (result, ()) =
+            within(async { tokio::join!(client.request("query", json!({})), script) }).await;
+        assert_eq!(result.unwrap(), json!("answer"));
+
+        let notification = within(client.next_notification()).await.unwrap();
+        assert_eq!(notification["method"], "$/progress");
+        let server_request = within(client.next_notification()).await.unwrap();
+        assert_eq!(server_request["method"], "window/workDoneProgress/create");
+        assert_eq!(server_request["id"], 99);
+    }
+
+    #[tokio::test]
+    async fn error_response_becomes_an_error() {
+        let (client, mut server) = connect();
+
+        let script = async {
+            let request = server.recv().await;
+            server
+                .send(json!({
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "error": { "code": -32601, "message": "no such method" }
+                }))
+                .await;
+        };
+        let (result, ()) =
+            within(async { tokio::join!(client.request("bogus", json!({})), script) }).await;
+
+        let error = result.expect_err("expected an error").to_string();
+        assert!(error.contains("no such method"), "{error}");
+    }
+}

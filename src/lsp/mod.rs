@@ -10,4 +10,6 @@
 
 pub mod client;
 pub mod lifecycle;
+#[cfg(test)]
+pub(crate) mod testing;
 pub mod transport;
