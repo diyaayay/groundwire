@@ -200,6 +200,9 @@ impl Client {
             }
             Err(_elapsed) => {
                 lock(&self.pending).waiters.remove(&id);
+                // Best effort: the server may be too stuck to read this, and the
+                // timeout is the error the caller needs either way.
+                let _ = self.notify("$/cancelRequest", json!({ "id": id })).await;
                 anyhow::bail!(
                     "language server did not answer {method} within {:?}",
                     self.request_timeout
@@ -454,8 +457,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unanswered_request_times_out() {
-        let (mut client, _server) = connect();
+    async fn unanswered_request_times_out_and_is_cancelled() {
+        let (mut client, mut server) = connect();
         client.set_request_timeout(Duration::from_millis(50));
 
         let error = within(client.request("stuck", json!({})))
@@ -464,6 +467,11 @@ mod tests {
             .to_string();
         assert!(error.contains("did not answer stuck"), "{error}");
         assert!(lock(&client.pending).waiters.is_empty());
+
+        let request = within(server.recv()).await;
+        let cancel = within(server.recv()).await;
+        assert_eq!(cancel["method"], "$/cancelRequest");
+        assert_eq!(cancel["params"]["id"], request["id"]);
     }
 
     struct BrokenWriter;
