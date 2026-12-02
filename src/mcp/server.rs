@@ -1,30 +1,11 @@
 //! The MCP server: exposes groundwire's capabilities as tools an agent can call.
 //!
-//! MCP and LSP are both JSON-RPC 2.0 over stdio, so this is the *mirror image* of
-//! the `lsp` side: there we are a client driving rust-analyzer; here we are a
-//! server answering Claude Code. The `rmcp` crate handles the protocol plumbing —
-//! framing, `initialize`, `tools/list`, `tools/call` — and we just declare tools.
+//! `rmcp` handles the protocol (framing, `initialize`, `tools/list`, `tools/call`)
+//! and the macros below generate the routing, so this file only declares tools.
 //!
-//! How the `rmcp` macros fit together (worth understanding, since they generate a
-//! lot of code on your behalf):
-//!
-//! - `#[tool]` marks an `async fn` as a tool. Its doc/`description` becomes the
-//!   tool description the agent sees; its `Parameters<T>` argument becomes the
-//!   tool's JSON input schema (derived from `T`'s `schemars::JsonSchema`).
-//! - `#[tool_router]` on the inherent `impl` collects every `#[tool]` fn into a
-//!   generated `Self::tool_router()`.
-//! - `#[tool_handler]` on `impl ServerHandler` wires `tools/list` and `tools/call`
-//!   to that router automatically — so we only hand-write `get_info`.
-//!
-//! ## Sharing the LSP client
-//!
-//! The server holds an [`Arc<Client>`]. That works *without a `Mutex`* because of a
-//! decision made back in `client.rs`: `request`/`notify` take `&self` (the mutable
-//! bits — stdin, the pending map — are behind the client's own internal locks). So
-//! many concurrent `tools/call`s can share one client and one rust-analyzer safely,
-//! each request correlated by id. The client's *`&mut self`* method
-//! (`next_notification`) is only used once, during startup lifecycle, before we
-//! wrap it in the `Arc` — so it never collides with the shared tool path.
+//! The server holds an `Arc<Client>` with no mutex around it. That is sound because
+//! `Client::request` and `Client::notify` take `&self`, so concurrent tool calls
+//! share one language server and are told apart by request id.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -39,10 +20,8 @@ use crate::lsp::client::Client;
 
 /// Arguments for [`GroundwireServer::find_definition`].
 ///
-/// `#[derive(schemars::JsonSchema)]` is what lets `#[tool]` publish an input schema
-/// to the agent — the field docs below become the per-parameter descriptions it
-/// reads. We use rmcp's re-exported `schemars` so its version can't drift from the
-/// one rmcp generates against.
+/// The field docs are published to the agent as parameter descriptions. `schemars`
+/// is rmcp's re-export so its version cannot drift from the one rmcp expects.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct FindDefinitionParams {
     /// Path to the source file, relative to the workspace root.
@@ -53,15 +32,13 @@ pub struct FindDefinitionParams {
     pub character: u32,
 }
 
-/// The groundwire MCP server: a warm, shared handle to a ready language server.
+/// The groundwire MCP server: a shared handle to a language server that has
+/// already finished indexing.
 ///
-/// Cheap to `Clone` (an `Arc` bump + a `PathBuf`), which matters because `rmcp` may
-/// clone the handler per connection.
+/// Cheap to clone, which matters because `rmcp` may clone the handler.
 #[derive(Clone)]
 pub struct GroundwireServer {
-    /// A rust-analyzer that has already finished indexing (see `main.rs`).
     client: Arc<Client>,
-    /// The workspace root, for resolving relative paths and building `file://` URIs.
     root: PathBuf,
 }
 
@@ -73,10 +50,6 @@ impl GroundwireServer {
 
 #[tool_router]
 impl GroundwireServer {
-    /// Find where the symbol at a given file position is defined.
-    ///
-    /// `read_only_hint` tells the agent this tool never mutates the workspace —
-    /// every groundwire tool is read-only, which is a deliberate part of the pitch.
     #[tool(
         description = "Find where the symbol at a file position is defined. Returns the definition's file:line:column. Read-only.",
         annotations(read_only_hint = true)
@@ -91,8 +64,6 @@ impl GroundwireServer {
         })?;
         let file_uri = format!("file://{}", absolute.display());
 
-        // Tell the server the file's current contents. Sending it every call keeps us
-        // correct even if the on-disk file changed since indexing.
         self.client
             .notify(
                 "textDocument/didOpen",
@@ -108,7 +79,7 @@ impl GroundwireServer {
             .await
             .map_err(|e| ErrorData::internal_error(format!("didOpen failed: {e}"), None))?;
 
-        // LSP positions are zero-based; our tool takes friendlier 1-based coordinates.
+        // The tool takes 1-based coordinates; LSP positions are zero-based.
         let result = self
             .client
             .request(
@@ -135,8 +106,8 @@ impl GroundwireServer {
 }
 
 impl GroundwireServer {
-    /// Render one LSP `Location` as a compact, agent-friendly `path:line:col`, with
-    /// the path made relative to the workspace root when possible.
+    /// Render an LSP `Location` as `path:line:col`, relative to the workspace root
+    /// when the path is inside it.
     fn render_location(&self, location: &Value) -> String {
         let uri = location["uri"].as_str().unwrap_or("<unknown>");
         let line = location["range"]["start"]["line"].as_u64().unwrap_or(0) + 1;
@@ -156,8 +127,7 @@ impl GroundwireServer {
     }
 }
 
-/// A definition response is either a single `Location` or an array of them (or
-/// `null`). Return the first, whichever shape it took.
+/// A definition response is a single `Location`, an array of them, or `null`.
 fn first_location(result: &Value) -> Option<&Value> {
     match result {
         Value::Array(items) => items.first(),
@@ -168,12 +138,8 @@ fn first_location(result: &Value) -> Option<&Value> {
 
 #[tool_handler]
 impl ServerHandler for GroundwireServer {
-    /// Advertised at `initialize`. We declare the `tools` capability explicitly so
-    /// clients know to call `tools/list`; `instructions` is a short hint the agent
-    /// may use to decide when to reach for us.
     fn get_info(&self) -> ServerInfo {
-        // `ServerInfo` is `#[non_exhaustive]`, so we can't use a struct literal even
-        // with `..Default::default()` — we start from the default and set fields.
+        // `ServerInfo` is `#[non_exhaustive]`, so a struct literal is not allowed.
         let mut info = ServerInfo::default();
         info.server_info = Implementation::new("groundwire", env!("CARGO_PKG_VERSION"));
         info.instructions = Some(

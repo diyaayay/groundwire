@@ -1,13 +1,12 @@
 //! The LSP client side of the bridge.
 //!
-//! We hand-roll an async LSP *client* (rather than use a framework) because the
-//! whole differentiation of groundwire lives here: correct lifecycle and
-//! readiness handling. `tower-lsp` and friends are server-side only anyway.
+//! Hand-written, because readiness and lifecycle handling are the part of this
+//! project that has to be right, and `tower-lsp` and similar crates only cover the
+//! server side.
 //!
-//! Layers, bottom to top (added phase by phase):
-//! - [`transport`] — frame JSON-RPC messages over a child process's stdio.  (Phase 1)
-//! - [`client`]    — correlate requests with responses; route notifications. (Phase 2)
-//! - [`lifecycle`] — the initialize → ready state machine.                   (Phase 2)
+//! - [`transport`] frames JSON-RPC messages over a byte stream.
+//! - [`client`] correlates requests with responses and routes notifications.
+//! - [`lifecycle`] runs `initialize` and waits until the server is ready.
 
 pub mod client;
 pub mod lifecycle;

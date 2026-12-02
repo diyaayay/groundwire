@@ -1,20 +1,11 @@
-//! End-to-end integration test: spawn the real `groundwire` binary, speak MCP to
-//! it over stdio, and verify `find_definition` resolves a real symbol through live
-//! rust-analyzer.
+//! End-to-end test: spawn the real `groundwire` binary, speak MCP to it over stdio,
+//! and check that `find_definition` resolves a symbol through live rust-analyzer.
 //!
-//! This is the test that exercises *everything* at once — the MCP server, the LSP
-//! client actor, the readiness lifecycle, and rust-analyzer itself — the way an
-//! agent actually uses it. Unlike the `transport` unit tests (pure, instant), this
-//! one:
+//! It needs `rust-analyzer` on `PATH` and skips without it. It is slow, because the
+//! server indexes this workspace before it answers.
 //!
-//! - **requires `rust-analyzer` on `PATH`** — it *skips* (does not fail) without it,
-//!   so the suite stays green on machines that don't have it;
-//! - **is slow** (~tens of seconds): the server indexes this workspace before it
-//!   answers, on purpose. That's the price of a *correct* answer instead of a racy one.
-//!
-//! We assert the *shape* of the result (a real `path:line:col` inside this repo),
-//! not exact coordinates — those shift as the source is edited, and the point of
-//! the test is that the whole pipeline works, not that a symbol lives on a fixed line.
+//! The assertion is on the shape of the result (a `path:line:col` inside this repo),
+//! because exact coordinates move whenever the source is edited.
 
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
@@ -63,14 +54,12 @@ fn find_definition_resolves_a_real_symbol_over_mcp() {
 
     let manifest_dir = env!("CARGO_MANIFEST_DIR");
 
-    // We ask "where is `GroundwireServer`, used in main.rs, defined?" — a call site,
-    // located by search so the test survives edits to the file.
+    // A call site in main.rs, found by search so the test survives edits to the file.
     let main_rs =
         std::fs::read_to_string(format!("{manifest_dir}/src/main.rs")).expect("read src/main.rs");
     let (line, character) = find_position(&main_rs, "GroundwireServer::new")
         .expect("`GroundwireServer::new` in main.rs");
 
-    // The MCP conversation: initialize, initialized, list tools, call find_definition.
     let requests = [
         json!({
             "jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -87,7 +76,7 @@ fn find_definition_resolves_a_real_symbol_over_mcp() {
             "params": {
                 "name": "find_definition",
                 "arguments": {
-                    // Positions in the tool are 1-based; convert from our 0-based find.
+                    // The tool takes 1-based positions.
                     "file_path": "src/main.rs",
                     "line": line + 1,
                     "character": character + 1
@@ -96,7 +85,6 @@ fn find_definition_resolves_a_real_symbol_over_mcp() {
         }),
     ];
 
-    // Spawn the real binary in this repo, so it indexes *this* workspace.
     let mut child = Command::new(env!("CARGO_BIN_EXE_groundwire"))
         .current_dir(manifest_dir)
         .stdin(Stdio::piped())
@@ -108,7 +96,7 @@ fn find_definition_resolves_a_real_symbol_over_mcp() {
     let mut stdin = child.stdin.take().expect("child stdin");
     let mut stdout = child.stdout.take().expect("child stdout");
 
-    // Read stdout on a thread so we can enforce a timeout instead of hanging forever.
+    // Read stdout on a thread so the test can time out instead of hanging.
     let (tx, rx) = mpsc::channel();
     let reader = thread::spawn(move || {
         let mut buf = String::new();
@@ -116,8 +104,7 @@ fn find_definition_resolves_a_real_symbol_over_mcp() {
         let _ = tx.send(buf);
     });
 
-    // Send every message as one newline-delimited JSON line, then close stdin — the
-    // EOF tells the server to finish and exit, which ends the reader's `read_to_string`.
+    // Closing stdin tells the server to exit, which ends the reader's `read_to_string`.
     for request in &requests {
         writeln!(stdin, "{request}").expect("write request");
     }
@@ -135,7 +122,6 @@ fn find_definition_resolves_a_real_symbol_over_mcp() {
     let _ = child.wait();
     let _ = reader.join();
 
-    // Parse the newline-delimited responses and index them by id.
     let mut by_id: std::collections::HashMap<u64, Value> = std::collections::HashMap::new();
     for line in output.lines().filter(|l| !l.trim().is_empty()) {
         let message: Value = serde_json::from_str(line)
@@ -145,7 +131,6 @@ fn find_definition_resolves_a_real_symbol_over_mcp() {
         }
     }
 
-    // tools/list must advertise find_definition.
     let tools = by_id
         .get(&2)
         .and_then(|m| m.pointer("/result/tools"))
@@ -158,7 +143,6 @@ fn find_definition_resolves_a_real_symbol_over_mcp() {
         "find_definition not listed in tools/list; got: {tools:?}"
     );
 
-    // tools/call must return a real location inside this repo.
     let text = by_id
         .get(&3)
         .and_then(|m| m.pointer("/result/content/0/text"))

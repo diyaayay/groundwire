@@ -1,11 +1,7 @@
-//! The payoff: ask rust-analyzer "where is this defined?" and get a real answer.
+//! Ask rust-analyzer where a symbol is defined, using the library directly.
 //!
-//! This ties Phase 2 together — [`Client`] (the actor) drives the conversation,
-//! [`lifecycle::initialize`] waits until indexing is genuinely done, and only then
-//! do we issue a `textDocument/definition` query. The symbol we ask about is a
-//! call to `write_message(` inside `src/lsp/client.rs`; a correct answer resolves
-//! it to its definition in `src/lsp/transport.rs`. groundwire understanding its
-//! own source is a fitting first real query.
+//! The query is the call to `write_message(` in `src/lsp/client.rs`. A correct
+//! answer points at its definition in `src/lsp/transport.rs`.
 //!
 //! ```sh
 //! cargo run --example definition
@@ -24,9 +20,7 @@ async fn main() -> Result<()> {
     let root = std::env::current_dir()?;
     let root_uri = format!("file://{}", root.display());
 
-    // The file and symbol we'll ask about. We locate the symbol by *searching the
-    // text* rather than hard-coding a line number, so this keeps working as the
-    // file is edited.
+    // Found by searching the text, so the example survives edits to the file.
     let target_rel = "src/lsp/client.rs";
     let needle = "write_message(";
 
@@ -43,7 +37,6 @@ async fn main() -> Result<()> {
         character + 1
     );
 
-    // --- Bring the server up and wait until it can actually answer. ---
     let mut client = Client::spawn(Command::new("rust-analyzer"))?;
     eprintln!("… initializing rust-analyzer and waiting for indexing (no fixed sleep) …");
     lifecycle::initialize(&mut client, &root_uri, Duration::from_secs(120))
@@ -51,7 +44,6 @@ async fn main() -> Result<()> {
         .context("server never became ready")?;
     eprintln!("✓ server ready\n");
 
-    // Tell the server about the file we're querying (its on-disk contents).
     client
         .notify(
             "textDocument/didOpen",
@@ -66,7 +58,6 @@ async fn main() -> Result<()> {
         )
         .await?;
 
-    // --- The actual query. ---
     let result = client
         .request(
             "textDocument/definition",
@@ -78,8 +69,6 @@ async fn main() -> Result<()> {
         .await
         .context("definition request failed")?;
 
-    // rust-analyzer answers with a `Location` or an array of them:
-    // `{ "uri": "...", "range": { "start": {line,character}, "end": {...} } }`.
     match first_location(&result) {
         Some(location) => {
             let uri = location["uri"].as_str().unwrap_or("<unknown>");
@@ -106,10 +95,8 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// Locate the first occurrence of `needle` as a zero-based `(line, character)`
-/// LSP position. `character` counts **UTF-16 code units**, per the LSP default
-/// `positionEncoding` — for ASCII source it equals the column, but computing it
-/// correctly is what makes this robust for any file.
+/// Zero-based `(line, character)` of the first occurrence of `needle`, with
+/// `character` in UTF-16 code units, the LSP default position encoding.
 fn find_position(text: &str, needle: &str) -> Option<(u32, u32)> {
     let byte_index = text.find(needle)?;
 
@@ -129,8 +116,7 @@ fn find_position(text: &str, needle: &str) -> Option<(u32, u32)> {
     Some((line, character))
 }
 
-/// The definition response is either a single `Location` object or an array of
-/// them. Return the first either way.
+/// A definition response is a single `Location`, an array of them, or `null`.
 fn first_location(result: &Value) -> Option<&Value> {
     match result {
         Value::Array(items) => items.first(),
