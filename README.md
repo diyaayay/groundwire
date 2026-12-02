@@ -25,6 +25,7 @@ Early. One tool works end to end, against rust-analyzer only.
 | `lsp::transport` | `Content-Length` JSON-RPC framing over async byte streams |
 | `lsp::client` | Request/response correlation, timeouts, replies to server requests |
 | `lsp::lifecycle` | `initialize`, then wait until the server reports it is ready |
+| `lsp::session` | Runs startup in the background and hands out the client once it is ready |
 | `lsp::documents` | Keeps the server's copy of a queried file in step with disk |
 | `lsp::uri` | Paths to `file://` URIs and back |
 | `mcp::server` | `rmcp` server over stdio with one tool, `find_definition` |
@@ -35,6 +36,8 @@ Not built yet:
 - Other language servers. `rust-analyzer` is hardcoded as the command, and the
   preferred readiness signal is a rust-analyzer extension.
 - Richer output. `find_definition` returns `path:line:column` and no source text.
+- Restarting the language server if it dies. Calls fail cleanly until groundwire
+  itself is restarted.
 - Windows paths.
 
 ## Design
@@ -55,6 +58,11 @@ empty or wrong with no error. groundwire opts in to rust-analyzer's
 `quiescent`. If a server never sends a status, it falls back to waiting for the
 `$/progress` pass titled "Indexing" to end. The only timer is a backstop for a
 server that goes completely silent.
+
+**The agent is never kept waiting on startup.** The MCP handshake is answered
+at once while rust-analyzer loads in the background. A tool call that arrives
+early waits up to 20 seconds, then returns a "still starting, try again" result
+the agent can read and act on. If startup fails, every call returns the reason.
 
 **A request always ends.** If the server exits, every request in flight fails
 straight away. If the server is alive but stuck, the request times out (60
@@ -79,10 +87,10 @@ cargo build
 claude mcp add groundwire -- "$(pwd)/target/debug/groundwire"
 ```
 
-groundwire starts rust-analyzer in the current directory, waits for it to be
-ready, then serves `find_definition` over stdio. The MCP connection is not
-accepted until the workspace is loaded, so the first connect is slow on a large
-project.
+groundwire serves `find_definition` over stdio as soon as it starts, and loads
+rust-analyzer on the current directory in the background. On a large project
+the first calls may come back with "still starting" until the workspace has
+loaded.
 
 ```text
 find_definition { file_path: "src/main.rs", line: 45, character: 19 }
@@ -113,8 +121,8 @@ cargo test
 
 Most tests run the client against a scripted fake server over an in-memory
 pipe. They cover out-of-order responses, a server that dies or stops answering
-mid-request, replies to server requests, the readiness rules, and document
-sync. One end-to-end test starts the real binary, speaks MCP to it and resolves
+mid-request, replies to server requests, the readiness rules, document sync,
+and callers waiting on a server that is still starting. One end-to-end test starts the real binary, speaks MCP to it and resolves
 a definition through rust-analyzer. It skips if rust-analyzer is not installed.
 
 CI runs `cargo fmt --check`, `cargo clippy -D warnings` and the tests, with
@@ -125,11 +133,12 @@ rust-analyzer installed so the end-to-end test runs.
 ```text
 src/
   lib.rs            crate docs
-  main.rs           start rust-analyzer, wait until ready, serve MCP over stdio
+  main.rs           serve MCP over stdio, start rust-analyzer in the background
   lsp/
     transport.rs    Content-Length framing
     client.rs       reader task, request correlation, timeouts, server requests
     lifecycle.rs    initialize and readiness
+    session.rs      background startup, callers wait with a deadline
     documents.rs    didOpen once, didChange after
     uri.rs          file:// URIs
     testing.rs      fake server for tests
