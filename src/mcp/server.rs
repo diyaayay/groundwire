@@ -3,12 +3,16 @@
 //! `rmcp` handles the protocol (framing, `initialize`, `tools/list`, `tools/call`)
 //! and the macros below generate the routing, so this file only declares tools.
 //!
-//! The server holds an `Arc<Client>` with no mutex around it. That is sound because
-//! `Client::request` and `Client::notify` take `&self`, so concurrent tool calls
-//! share one language server and are told apart by request id.
+//! The server answers the MCP handshake before the language server is ready. Each
+//! tool call asks the [`Session`] for the client and waits a bounded time for it.
+//!
+//! Tool calls share one `Arc<Client>` with no mutex around it. That is sound
+//! because `Client::request` and `Client::notify` take `&self`, so concurrent
+//! calls share one language server and are told apart by request id.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerInfo};
@@ -16,9 +20,16 @@ use rmcp::{ErrorData, ServerHandler, schemars, tool, tool_handler, tool_router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::lsp::client::Client;
 use crate::lsp::documents::Documents;
+use crate::lsp::session::Session;
 use crate::lsp::uri;
+
+/// How long a tool call waits for the language server to finish starting.
+///
+/// It has to stay well under the tool-call timeout of the agent on the other end.
+/// Otherwise the agent gives up first and never sees the "still starting" answer
+/// that tells it to try again.
+const READY_WAIT: Duration = Duration::from_secs(20);
 
 /// Arguments for [`GroundwireServer::find_definition`].
 ///
@@ -34,21 +45,21 @@ pub struct FindDefinitionParams {
     pub character: u32,
 }
 
-/// The groundwire MCP server: a shared handle to a language server that has
-/// already finished indexing.
+/// The groundwire MCP server: a shared handle to a language server that may
+/// still be starting.
 ///
 /// Cheap to clone, which matters because `rmcp` may clone the handler.
 #[derive(Clone)]
 pub struct GroundwireServer {
-    client: Arc<Client>,
+    session: Session,
     documents: Arc<Documents>,
     root: PathBuf,
 }
 
 impl GroundwireServer {
-    pub fn new(client: Arc<Client>, root: PathBuf) -> Self {
+    pub fn new(session: Session, root: PathBuf) -> Self {
         Self {
-            client,
+            session,
             documents: Arc::new(Documents::new()),
             root,
         }
@@ -73,17 +84,26 @@ impl GroundwireServer {
         let file_uri = uri::from_path(&absolute)
             .map_err(|e| ErrorData::invalid_params(format!("{e:#}"), None))?;
 
+        // A tool-level error, not a protocol error: the agent is shown this text
+        // and can act on it, by retrying or by reporting why startup failed.
+        let client = match self.session.client(READY_WAIT).await {
+            Ok(client) => client,
+            Err(not_ready) => {
+                let message = ContentBlock::text(not_ready.to_string());
+                return Ok(CallToolResult::error(vec![message]));
+            }
+        };
+
         // The file may have been edited since it was indexed or last queried.
         self.documents
-            .sync(&self.client, &file_uri, &source)
+            .sync(&client, &file_uri, &source)
             .await
             .map_err(|e| {
                 ErrorData::internal_error(format!("could not sync the file: {e:#}"), None)
             })?;
 
         // The tool takes 1-based coordinates; LSP positions are zero-based.
-        let result = self
-            .client
+        let result = client
             .request(
                 "textDocument/definition",
                 json!({
