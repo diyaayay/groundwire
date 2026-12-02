@@ -68,32 +68,26 @@ async fn wait_until_indexed(client: &mut Client, per_message_timeout: Duration) 
             }
         };
 
-        match message["method"].as_str().unwrap_or("") {
-            // The server waits for this reply before it reports progress.
-            "window/workDoneProgress/create" => {
-                if let Some(id) = message.get("id") {
-                    client.respond(id.clone(), Value::Null).await?;
-                }
+        // rust-analyzer asks to create each progress token and waits for the reply
+        // before it reports on it.
+        client.answer_server_request(&message).await?;
+
+        if message["method"].as_str() != Some("$/progress") {
+            continue;
+        }
+        let params = &message["params"];
+        let token = &params["token"];
+        let value = &params["value"];
+
+        match value["kind"].as_str().unwrap_or("") {
+            "begin" if value["title"].as_str() == Some("Indexing") => {
+                tracing::info!(%token, "indexing started");
+                indexing_token = Some(token.clone());
             }
-
-            "$/progress" => {
-                let params = &message["params"];
-                let token = &params["token"];
-                let value = &params["value"];
-
-                match value["kind"].as_str().unwrap_or("") {
-                    "begin" if value["title"].as_str() == Some("Indexing") => {
-                        tracing::info!(%token, "indexing started");
-                        indexing_token = Some(token.clone());
-                    }
-                    "end" if Some(token) == indexing_token.as_ref() => {
-                        tracing::info!(%token, "indexing complete — server is ready");
-                        return Ok(());
-                    }
-                    _ => {}
-                }
+            "end" if Some(token) == indexing_token.as_ref() => {
+                tracing::info!(%token, "indexing complete — server is ready");
+                return Ok(());
             }
-
             _ => {}
         }
     }

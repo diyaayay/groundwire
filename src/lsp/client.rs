@@ -64,6 +64,9 @@ impl Drop for CloseOnExit {
 /// server surfaces as an error while the agent is still waiting on the tool call.
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// JSON-RPC error code for a method the receiver does not implement.
+const METHOD_NOT_FOUND: i64 = -32601;
+
 /// Boxed so the same `Client` runs over a child's stdin or an in-memory pipe.
 type Writer = Box<dyn AsyncWrite + Send + Unpin>;
 
@@ -72,7 +75,10 @@ pub struct Client {
     /// A tokio mutex, because the lock is held across the write's `.await` so two
     /// callers cannot interleave halves of a frame. It is also what lets `request`
     /// take `&self`, so one `Client` can serve many concurrent callers.
-    writer: Mutex<Writer>,
+    ///
+    /// In an `Arc` because the background task that answers server requests after
+    /// startup writes too.
+    writer: Arc<Mutex<Writer>>,
 
     pending: Pending,
 
@@ -141,7 +147,7 @@ impl Client {
         ));
 
         Self {
-            writer: Mutex::new(Box::new(writer)),
+            writer: Arc::new(Mutex::new(Box::new(writer))),
             pending,
             next_id: AtomicI64::new(1),
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
@@ -230,24 +236,16 @@ impl Client {
         Ok(())
     }
 
-    /// Reply to a server-initiated request, echoing its `id`.
-    pub async fn respond(&self, id: Value, result: Value) -> Result<()> {
-        let response = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": result,
-        });
-        let mut writer = self.writer.lock().await;
-        write_message(&mut *writer, &response)
-            .await
-            .context("failed to send response to language server")?;
-        Ok(())
+    /// Reply to `message` if it is a server-initiated request. Notifications need
+    /// no reply and are left alone.
+    pub async fn answer_server_request(&self, message: &Value) -> Result<()> {
+        answer_server_request(&self.writer, message).await
     }
 
     /// Await the next server-sent notification or server-initiated request.
     ///
     /// Returns `None` once the reader task has ended, or after
-    /// [`drain_notifications`](Client::drain_notifications).
+    /// [`handle_messages_in_background`](Client::handle_messages_in_background).
     pub async fn next_notification(&mut self) -> Option<Value> {
         match self.notifications.as_mut() {
             Some(receiver) => receiver.recv().await,
@@ -255,13 +253,26 @@ impl Client {
         }
     }
 
-    /// Hand the notification stream to a background task that discards it.
+    /// Hand the notification stream to a background task for the rest of the
+    /// session. The task answers server requests and discards notifications.
     ///
-    /// Nobody reads notifications after startup, but the server keeps sending
-    /// them, and the unbounded channel would grow for the life of the session.
-    pub fn drain_notifications(&mut self) {
+    /// Nobody reads the stream after startup, but the server keeps using it. Left
+    /// alone, the unbounded channel would grow for the life of the session, and
+    /// every server request (rust-analyzer sends one before each progress report)
+    /// would wait for a reply that never comes.
+    pub fn handle_messages_in_background(&mut self) {
         if let Some(mut receiver) = self.notifications.take() {
-            tokio::spawn(async move { while receiver.recv().await.is_some() {} });
+            let writer = self.writer.clone();
+            tokio::spawn(async move {
+                while let Some(message) = receiver.recv().await {
+                    if let Err(error) = answer_server_request(&writer, &message).await {
+                        // A failed write means the server is gone. Dropping the
+                        // receiver lets the reader task wind down as well.
+                        tracing::warn!(%error, "stopped answering language server requests");
+                        break;
+                    }
+                }
+            });
         }
     }
 
@@ -275,6 +286,51 @@ impl Client {
         }
         Ok(())
     }
+}
+
+async fn answer_server_request(writer: &Mutex<Writer>, message: &Value) -> Result<()> {
+    let Some(reply) = reply_to_server_request(message) else {
+        return Ok(());
+    };
+    let mut writer = writer.lock().await;
+    write_message(&mut *writer, &reply)
+        .await
+        .context("failed to answer a language server request")?;
+    Ok(())
+}
+
+/// The reply owed to a server-initiated request, or `None` if `message` is not a
+/// request.
+///
+/// A request the server never hears back on can stall it, so every request gets
+/// an answer: an acknowledgement where that is all the server needs, and a
+/// "method not found" error for anything this client does not implement.
+fn reply_to_server_request(message: &Value) -> Option<Value> {
+    let id = message.get("id")?;
+    let method = message.get("method")?.as_str()?;
+
+    let outcome = match method {
+        "window/workDoneProgress/create"
+        | "client/registerCapability"
+        | "client/unregisterCapability" => Ok(Value::Null),
+        refresh if refresh.starts_with("workspace/") && refresh.ends_with("/refresh") => {
+            Ok(Value::Null)
+        }
+        // One entry per requested item. `null` tells the server to use its default.
+        "workspace/configuration" => {
+            let items = message["params"]["items"].as_array().map_or(0, Vec::len);
+            Ok(Value::Array(vec![Value::Null; items]))
+        }
+        other => Err(json!({
+            "code": METHOD_NOT_FOUND,
+            "message": format!("groundwire does not handle {other}"),
+        })),
+    };
+
+    Some(match outcome {
+        Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+        Err(error) => json!({ "jsonrpc": "2.0", "id": id, "error": error }),
+    })
 }
 
 /// The one task that owns the read side. It ends on EOF, on a read error, or once
@@ -333,7 +389,7 @@ mod tests {
     use tokio::io::AsyncWrite;
     use tokio::time::timeout;
 
-    use super::{Client, lock};
+    use super::{Client, METHOD_NOT_FOUND, lock, reply_to_server_request};
     use crate::lsp::testing::connect;
 
     const LIMIT: Duration = Duration::from_secs(5);
@@ -472,6 +528,59 @@ mod tests {
         let cancel = within(server.recv()).await;
         assert_eq!(cancel["method"], "$/cancelRequest");
         assert_eq!(cancel["params"]["id"], request["id"]);
+    }
+
+    #[test]
+    fn server_requests_get_a_reply_and_notifications_do_not() {
+        let acknowledged = reply_to_server_request(&json!({
+            "jsonrpc": "2.0", "id": 4, "method": "window/workDoneProgress/create",
+            "params": { "token": "t" }
+        }));
+        assert_eq!(
+            acknowledged,
+            Some(json!({ "jsonrpc": "2.0", "id": 4, "result": null }))
+        );
+
+        let refreshed = reply_to_server_request(&json!({
+            "jsonrpc": "2.0", "id": 5, "method": "workspace/diagnostic/refresh"
+        }));
+        assert_eq!(refreshed.unwrap()["result"], json!(null));
+
+        let configuration = reply_to_server_request(&json!({
+            "jsonrpc": "2.0", "id": "c", "method": "workspace/configuration",
+            "params": { "items": [{ "section": "a" }, { "section": "b" }] }
+        }));
+        assert_eq!(configuration.unwrap()["result"], json!([null, null]));
+
+        let unknown = reply_to_server_request(&json!({
+            "jsonrpc": "2.0", "id": 6, "method": "window/showDocument"
+        }))
+        .unwrap();
+        assert_eq!(unknown["id"], 6);
+        assert_eq!(unknown["error"]["code"], METHOD_NOT_FOUND);
+
+        let notification = json!({ "jsonrpc": "2.0", "method": "$/progress", "params": {} });
+        assert_eq!(reply_to_server_request(&notification), None);
+    }
+
+    #[tokio::test]
+    async fn server_requests_are_answered_in_the_background() {
+        let (mut client, mut server) = connect();
+        client.handle_messages_in_background();
+
+        server.notify("$/progress", json!({ "token": "t" })).await;
+        server
+            .send(json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "window/workDoneProgress/create",
+                "params": { "token": "t" }
+            }))
+            .await;
+
+        let reply = within(server.recv()).await;
+        assert_eq!(reply, json!({ "jsonrpc": "2.0", "id": 7, "result": null }));
+        assert!(client.next_notification().await.is_none());
     }
 
     struct BrokenWriter;

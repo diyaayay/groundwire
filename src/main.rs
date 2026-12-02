@@ -39,7 +39,7 @@ async fn main() -> Result<()> {
         .context("rust-analyzer never became ready")?;
     tracing::info!("rust-analyzer ready — serving MCP");
 
-    client.drain_notifications();
+    client.handle_messages_in_background();
     let client = Arc::new(client);
 
     let service = GroundwireServer::new(client, root).serve(stdio()).await?;
