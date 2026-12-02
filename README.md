@@ -3,7 +3,8 @@
 [![CI](https://github.com/diyaayay/groundwire/actions/workflows/ci.yml/badge.svg)](https://github.com/diyaayay/groundwire/actions/workflows/ci.yml)
 
 An LSP to MCP bridge in async Rust. It lets a coding agent ask a real language
-server where a symbol is defined, instead of grepping for its name.
+server where a symbol is defined and where it is used, instead of grepping for
+its name.
 
 Agents read code well but navigate it badly. "Where is this type defined?" has
 an exact answer, the one an editor gives you, but an agent without that tool
@@ -18,7 +19,7 @@ agent ──MCP (JSON-RPC/stdio)──►  groundwire  ──LSP (JSON-RPC/stdio
 
 ## Status
 
-Early. One tool works end to end, against rust-analyzer only.
+Early. Two tools work end to end, against rust-analyzer only.
 
 | Part | What it does |
 | --- | --- |
@@ -28,14 +29,14 @@ Early. One tool works end to end, against rust-analyzer only.
 | `lsp::session` | Starts the server in the background, restarts it if it dies, hands out the connection |
 | `lsp::documents` | Keeps the server's copy of a queried file in step with disk |
 | `lsp::uri` | Paths to `file://` URIs and back |
-| `mcp::server` | `rmcp` server over stdio with one tool, `find_definition`, and a cap on concurrent queries |
+| `mcp::server` | `rmcp` server over stdio with two tools, `find_definition` and `find_references`, and a cap on concurrent queries |
 
 Not built yet:
 
-- Other tools: references, hover, workspace symbols, diagnostics.
+- Other tools: hover, workspace symbols, diagnostics.
 - Other language servers. `rust-analyzer` is hardcoded as the command, and the
   preferred readiness signal is a rust-analyzer extension.
-- Richer output. `find_definition` returns `path:line:column` and no source text.
+- Measurements on a large workspace. The numbers below are from this repo only.
 - Windows paths.
 
 ## Design
@@ -83,6 +84,12 @@ where inside the language server it would be neither.
 rust-analyzer gets the LSP `shutdown` and `exit` sequence and five seconds to
 leave by itself before it is killed.
 
+**Results are sized for an agent.** Each location comes with its line of
+source, in the shape of a compiler or grep hit, so the agent does not need a
+file read to see what it was pointed at. `find_references` reports the total
+and lists at most fifty, sorted by file and position, so a widely used symbol
+cannot flood the context.
+
 **Failures are written for the agent.** A bad path, a server that is still
 starting and a failed query all come back as tool results with a plain message,
 not as protocol errors, because that is the text an agent actually gets to see.
@@ -105,24 +112,36 @@ cargo build
 claude mcp add groundwire -- "$(pwd)/target/debug/groundwire"
 ```
 
-groundwire serves `find_definition` over stdio as soon as it starts, and loads
+groundwire serves its tools over stdio as soon as it starts, and loads
 rust-analyzer on the current directory in the background. On a large project
 the first calls may come back with "still starting" until the workspace has
 loaded.
 
 ```text
 find_definition { file_path: "src/main.rs", line: 43, character: 19 }
-→ src/mcp/server.rs:99:12
+→ src/mcp/server.rs:119:12: pub struct GroundwireServer {
 ```
 
 That call asks where `GroundwireServer`, used in `main.rs`, is defined, and
 gets the struct definition in another module. Lines and columns are 1-based.
 
+```text
+find_references { file_path: "src/main.rs", line: 43, character: 19 }
+→ 10 references:
+  src/main.rs:14:22: use groundwire::mcp::GroundwireServer;
+  src/main.rs:43:19: let service = GroundwireServer::new(session.clone(), root)
+  src/mcp/mod.rs:5:17: pub use server::GroundwireServer;
+  src/mcp/server.rs:125:6: impl GroundwireServer {
+  ...
+```
+
+Pass `include_declaration: true` to list the declaration as well.
+
 ![groundwire's find_definition called from the MCP Inspector, resolving a symbol to its definition across files](docs/demo_mcp.png)
 
 *The same call in the [MCP Inspector](https://github.com/modelcontextprotocol/inspector).
-The screenshot is from an earlier commit, so its line numbers differ from the
-example above.*
+The screenshot is from an earlier commit, so its line numbers and output format
+differ from the example above.*
 
 ### As examples
 
@@ -141,11 +160,35 @@ Most tests run the client against a scripted fake server over an in-memory
 pipe. They cover out-of-order responses, a server that dies or stops answering
 mid-request, replies to server requests, the readiness rules, document sync,
 callers waiting on a server that is still starting, restarts after a crash,
-the query cap, and shutdown. One end-to-end test starts the real binary, speaks MCP to it and resolves
-a definition through rust-analyzer. It skips if rust-analyzer is not installed.
+the query cap, and shutdown.
+
+Four end-to-end tests start the real binary and speak MCP to it: the tool
+list, a definition, references across files, and a restart, where the test
+kills rust-analyzer and checks that the same answer comes back from a new
+process. They skip if rust-analyzer is not installed, and the restart test is
+Linux only.
 
 CI runs `cargo fmt --check`, `cargo clippy -D warnings` and the tests, with
-rust-analyzer installed so the end-to-end test runs.
+rust-analyzer installed so the end-to-end tests run.
+
+## Measurements
+
+Measured on this repository (about 3,400 lines of Rust) with a release build,
+rust-analyzer 1.100.0 and an Intel i5-1135G7 laptop. Three runs, 300 calls per
+tool in each, timed from an MCP client over stdio. They say nothing yet about
+a large workspace.
+
+| What | Measured |
+| --- | --- |
+| MCP handshake answered | about 2 ms after launch |
+| First successful answer, including rust-analyzer loading the workspace | 8.9 to 9.5 s |
+| `find_definition`, median | 0.4 ms |
+| `find_definition`, 95th percentile | 0.6 to 0.7 ms |
+| `find_references`, median | 1.4 to 1.7 ms |
+| `find_references`, 95th percentile | 2.0 to 2.2 ms |
+
+The calls repeat one query, so rust-analyzer's caches are warm. The slowest
+`find_references` call in each run, the first, took 180 to 270 ms.
 
 ## Layout
 
@@ -162,12 +205,12 @@ src/
     uri.rs          file:// URIs
     testing.rs      fake server for tests
   mcp/
-    server.rs       rmcp server and the find_definition tool
+    server.rs       rmcp server, the two tools, the query cap
 examples/
   handshake.rs
   definition.rs
 tests/
-  mcp_stdio.rs      end-to-end test against rust-analyzer
+  mcp_stdio.rs      end-to-end tests against rust-analyzer
 ```
 
 ## Built with
