@@ -17,6 +17,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::lsp::client::Client;
+use crate::lsp::documents::Documents;
 use crate::lsp::uri;
 
 /// Arguments for [`GroundwireServer::find_definition`].
@@ -40,12 +41,17 @@ pub struct FindDefinitionParams {
 #[derive(Clone)]
 pub struct GroundwireServer {
     client: Arc<Client>,
+    documents: Arc<Documents>,
     root: PathBuf,
 }
 
 impl GroundwireServer {
     pub fn new(client: Arc<Client>, root: PathBuf) -> Self {
-        Self { client, root }
+        Self {
+            client,
+            documents: Arc::new(Documents::new()),
+            root,
+        }
     }
 }
 
@@ -66,20 +72,13 @@ impl GroundwireServer {
         let file_uri = uri::from_path(&absolute)
             .map_err(|e| ErrorData::invalid_params(format!("{e:#}"), None))?;
 
-        self.client
-            .notify(
-                "textDocument/didOpen",
-                json!({
-                    "textDocument": {
-                        "uri": file_uri,
-                        "languageId": "rust",
-                        "version": 1,
-                        "text": source,
-                    }
-                }),
-            )
+        // The file may have been edited since it was indexed or last queried.
+        self.documents
+            .sync(&self.client, &file_uri, &source)
             .await
-            .map_err(|e| ErrorData::internal_error(format!("didOpen failed: {e}"), None))?;
+            .map_err(|e| {
+                ErrorData::internal_error(format!("could not sync the file: {e:#}"), None)
+            })?;
 
         // The tool takes 1-based coordinates; LSP positions are zero-based.
         let result = self
