@@ -11,6 +11,7 @@
 //! `Client::request` and `Client::notify` take `&self`, so concurrent calls share
 //! one language server and are told apart by request id.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -115,7 +116,7 @@ impl GroundwireServer {
 #[tool_router]
 impl GroundwireServer {
     #[tool(
-        description = "Find where the symbol at a file position is defined. Returns the definition's file:line:column. Read-only.",
+        description = "Find where the symbol at a file position is defined. Returns each definition as file:line:column followed by that line of source. Read-only.",
         annotations(read_only_hint = true)
     )]
     async fn find_definition(
@@ -177,32 +178,71 @@ impl GroundwireServer {
             .await
             .map_err(|e| format!("definition query failed: {e:#}"))?;
 
-        Ok(match first_location(&result) {
-            Some(location) => self.render_location(location),
-            None => "No definition found at that position.".to_string(),
-        })
+        let found = locations(&result);
+        if found.is_empty() {
+            return Ok("No definition found at that position.".to_owned());
+        }
+
+        let mut sources = SourceLines::default();
+        let mut lines = Vec::with_capacity(found.len());
+        for location in found {
+            lines.push(render_location(&self.root, location, &mut sources).await);
+        }
+        Ok(lines.join("\n"))
     }
+}
 
-    /// Render an LSP `Location` as `path:line:col`, relative to the workspace root
-    /// when the path is inside it.
-    fn render_location(&self, location: &Value) -> String {
-        let location_uri = location["uri"].as_str().unwrap_or("<unknown>");
-        let line = location["range"]["start"]["line"].as_u64().unwrap_or(0) + 1;
-        let column = location["range"]["start"]["character"]
-            .as_u64()
-            .unwrap_or(0)
-            + 1;
+/// Longest piece of a source line shown next to a location. A minified or
+/// generated line would otherwise put kilobytes into a single result.
+const MAX_SOURCE_CHARS: usize = 160;
 
-        let shown = match uri::to_path(location_uri) {
-            Some(path) => path
-                .strip_prefix(&self.root)
-                .unwrap_or(&path)
-                .display()
-                .to_string(),
-            None => location_uri.to_string(),
-        };
+/// The lines of files that locations point into, read at most once per result.
+#[derive(Default)]
+struct SourceLines {
+    /// `None` records a file that could not be read, so it is not tried again.
+    files: HashMap<PathBuf, Option<Vec<String>>>,
+}
 
-        format!("{shown}:{line}:{column}")
+impl SourceLines {
+    /// The trimmed text of a zero-based line, if the file can be read and the
+    /// line has anything on it.
+    async fn line(&mut self, path: &Path, index: usize) -> Option<String> {
+        if !self.files.contains_key(path) {
+            let lines = tokio::fs::read_to_string(path)
+                .await
+                .ok()
+                .map(|text| text.lines().map(str::to_owned).collect());
+            self.files.insert(path.to_owned(), lines);
+        }
+
+        let text = self.files.get(path)?.as_ref()?.get(index)?.trim();
+        if text.is_empty() {
+            return None;
+        }
+        Some(text.chars().take(MAX_SOURCE_CHARS).collect())
+    }
+}
+
+/// Render an LSP `Location` as `path:line:col: source`, the shape of a compiler
+/// or grep hit. The path is relative to the workspace root when it is inside it.
+/// The source text saves the agent a file read just to see what it was pointed at.
+/// It is left off when the file cannot be read.
+async fn render_location(root: &Path, location: &Value, sources: &mut SourceLines) -> String {
+    let location_uri = location["uri"].as_str().unwrap_or("<unknown>");
+    let start = &location["range"]["start"];
+    let line = start["line"].as_u64().unwrap_or(0);
+    let column = start["character"].as_u64().unwrap_or(0);
+
+    let Some(path) = uri::to_path(location_uri) else {
+        return format!("{location_uri}:{}:{}", line + 1, column + 1);
+    };
+    let shown = path.strip_prefix(root).unwrap_or(&path).display();
+    let position = format!("{shown}:{}:{}", line + 1, column + 1);
+
+    let index = usize::try_from(line).unwrap_or(usize::MAX);
+    match sources.line(&path, index).await {
+        Some(text) => format!("{position}: {text}"),
+        None => position,
     }
 }
 
@@ -228,12 +268,13 @@ fn resolve_in_workspace(root: &Path, file_path: &str) -> Result<PathBuf, String>
     Ok(root.join(relative))
 }
 
-/// A definition response is a single `Location`, an array of them, or `null`.
-fn first_location(result: &Value) -> Option<&Value> {
+/// The locations in a response, which is a single `Location`, an array of them,
+/// or `null`.
+fn locations(result: &Value) -> Vec<&Value> {
     match result {
-        Value::Array(items) => items.first(),
-        Value::Object(_) => Some(result),
-        _ => None,
+        Value::Array(items) => items.iter().collect(),
+        Value::Object(_) => vec![result],
+        _ => Vec::new(),
     }
 }
 
@@ -261,7 +302,82 @@ mod tests {
 
     use std::time::Duration;
 
-    use super::{QueryLimit, resolve_in_workspace};
+    use serde_json::{Value, json};
+
+    use super::{
+        MAX_SOURCE_CHARS, QueryLimit, SourceLines, locations, render_location, resolve_in_workspace,
+    };
+    use crate::lsp::uri;
+
+    fn location(path: &std::path::Path, line: u64, character: u64) -> Value {
+        json!({
+            "uri": uri::from_path(path).unwrap(),
+            "range": {
+                "start": { "line": line, "character": character },
+                "end": { "line": line, "character": character + 1 }
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn location_is_rendered_with_its_line_of_source() {
+        let fixture = Fixture::new("render");
+        let file = fixture.root.join("src/lib.rs");
+        fs::write(&file, "mod a;\n\n    pub fn two() {}\n").unwrap();
+
+        let mut sources = SourceLines::default();
+        let rendered = render_location(&fixture.root, &location(&file, 2, 11), &mut sources).await;
+        assert_eq!(rendered, "src/lib.rs:3:12: pub fn two() {}");
+
+        // A blank line has no text worth showing.
+        let blank = render_location(&fixture.root, &location(&file, 1, 0), &mut sources).await;
+        assert_eq!(blank, "src/lib.rs:2:1");
+    }
+
+    #[tokio::test]
+    async fn location_outside_the_workspace_keeps_its_full_path() {
+        let fixture = Fixture::new("render-outside");
+        let file = fixture.base.join("outside/secret.rs");
+        fs::write(&file, "struct Dependency;\n").unwrap();
+
+        let mut sources = SourceLines::default();
+        let rendered = render_location(&fixture.root, &location(&file, 0, 7), &mut sources).await;
+        assert_eq!(
+            rendered,
+            format!("{}:1:8: struct Dependency;", file.display())
+        );
+    }
+
+    #[tokio::test]
+    async fn unreadable_file_and_long_line_degrade_gracefully() {
+        let fixture = Fixture::new("render-degraded");
+        let mut sources = SourceLines::default();
+
+        let missing = fixture.root.join("src/gone.rs");
+        let rendered =
+            render_location(&fixture.root, &location(&missing, 4, 0), &mut sources).await;
+        assert_eq!(rendered, "src/gone.rs:5:1");
+
+        let long = fixture.root.join("src/lib.rs");
+        fs::write(&long, "x".repeat(MAX_SOURCE_CHARS * 3)).unwrap();
+        let rendered = render_location(&fixture.root, &location(&long, 0, 0), &mut sources).await;
+        assert_eq!(
+            rendered,
+            format!("src/lib.rs:1:1: {}", "x".repeat(MAX_SOURCE_CHARS))
+        );
+    }
+
+    #[test]
+    fn locations_accepts_every_shape_a_response_can_take() {
+        let one = json!({ "uri": "file:///a.rs" });
+        assert_eq!(locations(&one), vec![&one]);
+
+        let many = json!([{ "uri": "file:///a.rs" }, { "uri": "file:///b.rs" }]);
+        assert_eq!(locations(&many).len(), 2);
+
+        assert!(locations(&Value::Null).is_empty());
+        assert!(locations(&json!([])).is_empty());
+    }
 
     #[tokio::test]
     async fn calls_beyond_the_limit_wait_and_are_then_turned_away() {
