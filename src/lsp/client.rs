@@ -19,7 +19,7 @@ use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
@@ -94,6 +94,10 @@ pub struct Client {
 
     /// Held so the task lives as long as the `Client`. It ends on its own at EOF.
     _reader: JoinHandle<()>,
+
+    /// The reader task holds the sending half and never sends. The channel
+    /// closing is the signal: it means the reader task has ended.
+    reader_alive: watch::Receiver<()>,
 }
 
 impl Client {
@@ -139,11 +143,13 @@ impl Client {
         // Unbounded, so a slow consumer can never stall the reader. A stalled
         // reader would also stall every response.
         let (notif_tx, notif_rx) = mpsc::unbounded_channel();
+        let (alive_tx, reader_alive) = watch::channel(());
 
         let reader = tokio::spawn(reader_loop(
             BufReader::new(reader),
             pending.clone(),
             notif_tx,
+            alive_tx,
         ));
 
         Self {
@@ -154,7 +160,15 @@ impl Client {
             notifications: Some(notif_rx),
             child,
             _reader: reader,
+            reader_alive,
         }
+    }
+
+    /// Resolves once the connection is gone: the server exited, closed its output,
+    /// or sent something unreadable. Requests made after this fail at once.
+    pub async fn closed(&self) {
+        let mut reader_alive = self.reader_alive.clone();
+        while reader_alive.changed().await.is_ok() {}
     }
 
     /// Change how long [`request`](Client::request) waits for a response.
@@ -339,6 +353,9 @@ async fn reader_loop<R>(
     mut reader: BufReader<R>,
     pending: Pending,
     notifications: mpsc::UnboundedSender<Value>,
+    // Dropped when this function returns or unwinds, after `_close` below, so
+    // `Client::closed` resolves only once the pending map is marked closed.
+    _alive: watch::Sender<()>,
 ) where
     R: AsyncRead + Unpin,
 {
@@ -488,6 +505,26 @@ mod tests {
             .expect("request task panicked");
         let error = outcome.expect_err("expected an error").to_string();
         assert!(error.contains("closed before it responded"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn closed_resolves_when_the_server_goes_away_and_not_before() {
+        let (client, server) = connect();
+
+        let too_early = timeout(Duration::from_millis(50), client.closed()).await;
+        assert!(
+            too_early.is_err(),
+            "closed() resolved while still connected"
+        );
+
+        drop(server);
+        within(client.closed()).await;
+        // By now the pending map is closed too, so a request fails at once.
+        let error = client.request("late", json!({})).await.unwrap_err();
+        assert!(
+            error.to_string().contains("connection is closed"),
+            "{error}"
+        );
     }
 
     #[tokio::test]
