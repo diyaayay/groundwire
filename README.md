@@ -2,122 +2,152 @@
 
 [![CI](https://github.com/diyaayay/groundwire/actions/workflows/ci.yml/badge.svg)](https://github.com/diyaayay/groundwire/actions/workflows/ci.yml)
 
-A correctness-first, token-efficient **LSP → MCP bridge**, written in async Rust.
+An LSP to MCP bridge in async Rust. It lets a coding agent ask a real language
+server where a symbol is defined, instead of grepping for its name.
 
-Coding agents read code well but *navigate* it poorly. Questions like "who calls
-this function?", "where is this type defined?", and "what does this expression
-resolve to?" have exact answers — the ones your editor gives you instantly — yet
-an agent without those tools falls back to `grep`, which happily returns
-comments, string literals, and unrelated symbols that merely share a name.
-
-Editors don't guess. They ask a **Language Server** (rust-analyzer, tsserver,
-gopls, …) that has actually parsed and type-checked the project. `groundwire` is
-the adapter that puts that same semantic layer in front of an agent: it speaks
-**MCP** to the agent, drives a real language server over **LSP**, and returns
-compact, LLM-shaped answers instead of raw editor payloads.
+Agents read code well but navigate it badly. "Where is this type defined?" has
+an exact answer, the one an editor gives you, but an agent without that tool
+falls back to text search, which also matches comments, strings and unrelated
+symbols that share the name. Editors get the exact answer from a language
+server that has parsed and type-checked the project. groundwire puts that
+server behind an MCP tool.
 
 ```text
-Claude Code ──MCP (JSON-RPC/stdio)──►  groundwire  ──LSP (JSON-RPC/stdio)──►  rust-analyzer
-            ◄──── compact snippets ───            ◄──── Location / Hover ────
+agent ──MCP (JSON-RPC/stdio)──►  groundwire  ──LSP (JSON-RPC/stdio)──►  rust-analyzer
 ```
-
-Both protocols are JSON-RPC 2.0 over stdio, so the bridge is fundamentally a
-translation and *lifecycle* problem — not a networking one.
 
 ## Status
 
-Early and built in the open. This is a from-scratch implementation; each layer
-lands only once it works against a real language server, not as an empty stub.
+Early. One tool works end to end, against rust-analyzer only.
 
-| Layer | What it does | State |
-| --- | --- | --- |
-| `lsp::transport` | `Content-Length` JSON-RPC framing over async byte streams | **done**, unit-tested |
-| `lsp::client` | Request/response correlation + notification routing (the actor task) | **done** |
-| `lsp::lifecycle` | `initialize → ready` state machine, indexing-readiness detection | **done** |
-| `mcp` server | `rmcp` server over stdio exposing `find_definition`, wired to live rust-analyzer | **done**, usable in Claude Code |
-| more tools | `find_references`, `hover`, workspace symbols, diagnostics | next |
-| `format` | LSP results → compact, token-efficient text | planned |
+| Part | What it does |
+| --- | --- |
+| `lsp::transport` | `Content-Length` JSON-RPC framing over async byte streams |
+| `lsp::client` | Request/response correlation, timeouts, replies to server requests |
+| `lsp::lifecycle` | `initialize`, then wait until the server reports it is ready |
+| `lsp::documents` | Keeps the server's copy of a queried file in step with disk |
+| `lsp::uri` | Paths to `file://` URIs and back |
+| `mcp::server` | `rmcp` server over stdio with one tool, `find_definition` |
 
-**It runs end-to-end today:** an agent can connect over MCP and call
-`find_definition`, and groundwire answers it by driving real rust-analyzer.
+Not built yet:
 
-The reason that works — and the part most bridges get wrong — is readiness. A
-language server is not ready the moment it starts: rust-analyzer indexes the
-workspace first, and a query sent too early returns wrong or empty results.
-groundwire detects readiness *for real*, by watching the server's own
-`$/progress` stream for the indexing pass to finish — never a fixed `sleep`.
+- Other tools: references, hover, workspace symbols, diagnostics.
+- Other language servers. `rust-analyzer` is hardcoded as the command, and the
+  preferred readiness signal is a rust-analyzer extension.
+- Richer output. `find_definition` returns `path:line:column` and no source text.
+- Windows paths.
+
+## Design
+
+Both protocols are JSON-RPC over stdio, so the work is mostly lifecycle and
+failure handling. These are the decisions that shape the code.
+
+**One task owns the server's stdout.** Responses arrive out of order and are
+mixed with notifications and requests from the server. A single reader task
+routes each frame: a response goes to the `oneshot` registered under its id,
+everything else goes to a channel. Callers only need `&self`, so concurrent
+tool calls share one language server without a lock around the client.
+
+**Readiness comes from the server, not a timer.** rust-analyzer loads and
+indexes the workspace after it starts, and a query sent too early comes back
+empty or wrong with no error. groundwire opts in to rust-analyzer's
+`experimental/serverStatus` notification and waits for it to report
+`quiescent`. If a server never sends a status, it falls back to waiting for the
+`$/progress` pass titled "Indexing" to end. The only timer is a backstop for a
+server that goes completely silent.
+
+**A request always ends.** If the server exits, every request in flight fails
+straight away. If the server is alive but stuck, the request times out (60
+seconds by default) and is cancelled on the server. A tool call never hangs on
+a dead language server.
+
+**The server gets its replies.** rust-analyzer sends its own requests for the
+whole session, for example before each progress report. They are answered in
+the background after startup instead of being dropped.
+
+**stdout is reserved for MCP.** The binary's stdout carries protocol frames, so
+all logging goes to stderr through `tracing`.
 
 ## Try it
 
-Requires a recent Rust toolchain and `rust-analyzer` on your `PATH`.
+You need a recent Rust toolchain and `rust-analyzer` on your `PATH`.
 
-### As an MCP server (what an agent actually uses)
+### As an MCP server
 
 ```sh
 cargo build
 claude mcp add groundwire -- "$(pwd)/target/debug/groundwire"
 ```
 
-On startup groundwire spawns rust-analyzer, waits for it to finish indexing, and
-serves a `find_definition` tool over stdio. Ask your agent where a symbol is
-defined and it resolves through the real language server:
+groundwire starts rust-analyzer in the current directory, waits for it to be
+ready, then serves `find_definition` over stdio. The MCP connection is not
+accepted until the workspace is loaded, so the first connect is slow on a large
+project.
 
 ```text
-find_definition { file_path: "src/main.rs", line: 62, character: 19 }
-→ src/mcp/server.rs:61:12
+find_definition { file_path: "src/main.rs", line: 45, character: 19 }
+→ src/mcp/server.rs:42:12
 ```
 
-That is "where is `GroundwireServer` — used here in `main.rs` — actually
-defined?" answered with its definition, *across modules*. It's semantic: a jump
-from a use site to the one true definition, which `grep` cannot do.
+That call asks where `GroundwireServer`, used in `main.rs`, is defined, and
+gets the struct definition in another module. Lines and columns are 1-based.
 
 ![groundwire's find_definition called from the MCP Inspector, resolving a symbol to its definition across files](docs/demo_mcp.png)
 
-*Verified with the [MCP Inspector](https://github.com/modelcontextprotocol/inspector): groundwire connected as an MCP server (left), the `find_definition` call and its `src/mcp/server.rs:61:12` result (center).*
+*The same call in the [MCP Inspector](https://github.com/modelcontextprotocol/inspector).
+The screenshot is from an earlier commit, so its line numbers differ from the
+example above.*
 
-### As standalone examples (no agent needed)
+### As examples
 
 ```sh
-cargo run --example definition   # waits for indexing, resolves a real definition
+cargo run --example definition   # waits for readiness, resolves one definition
 cargo run --example handshake    # the initialize handshake only
-cargo test                       # framing round-trip + boundary tests
 ```
 
-## Design principles
+## Tests
 
-- **Correctness before features.** A fast wrong answer is worse than a slow
-  right one. Readiness is detected from the server's own progress signals, never
-  guessed with a timer.
-- **stdout is sacred.** On the binary, stdout carries the MCP protocol stream.
-  Every human-facing log line goes to stderr via `tracing`; nothing else is
-  allowed to touch stdout.
-- **Token-efficient output.** Editor payloads are verbose. The agent gets the
-  minimal snippet that answers the question, not a raw `Location` array.
-- **Library + thin binary.** All logic lives in the `groundwire` library crate
-  so it can be integration-tested against a real language server; the binary is
-  just a stdio entry point.
+```sh
+cargo test
+```
+
+Most tests run the client against a scripted fake server over an in-memory
+pipe. They cover out-of-order responses, a server that dies or stops answering
+mid-request, replies to server requests, the readiness rules, and document
+sync. One end-to-end test starts the real binary, speaks MCP to it and resolves
+a definition through rust-analyzer. It skips if rust-analyzer is not installed.
+
+CI runs `cargo fmt --check`, `cargo clippy -D warnings` and the tests, with
+rust-analyzer installed so the end-to-end test runs.
 
 ## Layout
 
 ```text
 src/
-  lib.rs            crate docs + module map
-  main.rs           entry point: bring rust-analyzer up, then serve MCP over stdio
+  lib.rs            crate docs
+  main.rs           start rust-analyzer, wait until ready, serve MCP over stdio
   lsp/
-    mod.rs
-    transport.rs    Content-Length framing (read_message / write_message)
-    client.rs       the actor: request/response correlation + notification routing
-    lifecycle.rs    initialize → ready state machine (indexing readiness via $/progress)
+    transport.rs    Content-Length framing
+    client.rs       reader task, request correlation, timeouts, server requests
+    lifecycle.rs    initialize and readiness
+    documents.rs    didOpen once, didChange after
+    uri.rs          file:// URIs
+    testing.rs      fake server for tests
   mcp/
-    mod.rs
-    server.rs       rmcp server + the find_definition tool
+    server.rs       rmcp server and the find_definition tool
 examples/
-  handshake.rs      proof of life: the initialize handshake
-  definition.rs     end-to-end: wait for indexing, resolve a real definition
+  handshake.rs
+  definition.rs
+tests/
+  mcp_stdio.rs      end-to-end test against rust-analyzer
 ```
 
 ## Built with
 
-Rust (edition 2024) · [tokio](https://tokio.rs) ·
-[rmcp](https://crates.io/crates/rmcp) · [serde](https://serde.rs) ·
-[lsp-types](https://crates.io/crates/lsp-types) · [tracing](https://crates.io/crates/tracing)
+Rust (edition 2024), [tokio](https://tokio.rs),
+[rmcp](https://crates.io/crates/rmcp), [serde](https://serde.rs) and
+[tracing](https://crates.io/crates/tracing).
+
+## License
+
+MIT or Apache-2.0, at your option.
