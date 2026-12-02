@@ -139,10 +139,49 @@ impl GroundwireServer {
     /// The answer to a `find_definition` call, or a message for the caller that
     /// says what went wrong.
     async fn definition(&self, params: &FindDefinitionParams) -> Result<String, String> {
-        let absolute = resolve_in_workspace(&self.root, &params.file_path)?;
+        let result = self
+            .query(
+                "textDocument/definition",
+                &params.file_path,
+                params.line,
+                params.character,
+                json!({}),
+            )
+            .await?;
+
+        let found = locations(&result);
+        if found.is_empty() {
+            return Ok("No definition found at that position.".to_owned());
+        }
+
+        let mut sources = SourceLines::default();
+        let mut lines = Vec::with_capacity(found.len());
+        for location in found {
+            lines.push(render_location(&self.root, location, &mut sources).await);
+        }
+        Ok(lines.join("\n"))
+    }
+}
+
+impl GroundwireServer {
+    /// Send one query about a position in a file and return the raw result.
+    ///
+    /// Everything a position-based tool has to get right before it may ask is
+    /// here, in order: the path is inside the workspace, the language server is
+    /// up, a query slot is free, and the server has the file's current text.
+    /// `extra` is merged into the request parameters.
+    async fn query(
+        &self,
+        method: &str,
+        file_path: &str,
+        line: u32,
+        character: u32,
+        extra: Value,
+    ) -> Result<Value, String> {
+        let absolute = resolve_in_workspace(&self.root, file_path)?;
         let source = tokio::fs::read_to_string(&absolute)
             .await
-            .map_err(|e| format!("cannot read {}: {e}", params.file_path))?;
+            .map_err(|e| format!("cannot read {file_path}: {e}"))?;
         let file_uri = uri::from_path(&absolute).map_err(|e| format!("{e:#}"))?;
 
         let connection = self
@@ -162,33 +201,23 @@ impl GroundwireServer {
             .await
             .map_err(|e| format!("could not send the file to the language server: {e:#}"))?;
 
-        // The tool takes 1-based coordinates; LSP positions are zero-based.
-        let result = connection
+        // The tools take 1-based coordinates; LSP positions are zero-based.
+        let mut params = json!({
+            "textDocument": { "uri": file_uri },
+            "position": {
+                "line": line.saturating_sub(1),
+                "character": character.saturating_sub(1),
+            }
+        });
+        if let (Some(params), Value::Object(extra)) = (params.as_object_mut(), extra) {
+            params.extend(extra);
+        }
+
+        connection
             .client
-            .request(
-                "textDocument/definition",
-                json!({
-                    "textDocument": { "uri": file_uri },
-                    "position": {
-                        "line": params.line.saturating_sub(1),
-                        "character": params.character.saturating_sub(1),
-                    }
-                }),
-            )
+            .request(method, params)
             .await
-            .map_err(|e| format!("definition query failed: {e:#}"))?;
-
-        let found = locations(&result);
-        if found.is_empty() {
-            return Ok("No definition found at that position.".to_owned());
-        }
-
-        let mut sources = SourceLines::default();
-        let mut lines = Vec::with_capacity(found.len());
-        for location in found {
-            lines.push(render_location(&self.root, location, &mut sources).await);
-        }
-        Ok(lines.join("\n"))
+            .map_err(|e| format!("{method} failed: {e:#}"))
     }
 }
 
