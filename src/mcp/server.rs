@@ -92,6 +92,25 @@ pub struct FindDefinitionParams {
     pub character: u32,
 }
 
+/// Arguments for the `find_references` tool.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct FindReferencesParams {
+    /// Path to the source file, relative to the workspace root.
+    pub file_path: String,
+    /// 1-based line number of the symbol to look up.
+    pub line: u32,
+    /// 1-based column of the symbol to look up.
+    pub character: u32,
+    /// Also list the symbol's own declaration. Defaults to false.
+    #[serde(default)]
+    pub include_declaration: bool,
+}
+
+/// Most references listed in one result. A widely used symbol can have thousands,
+/// which would flood the agent's context. The total is always reported, so the
+/// agent knows when it is looking at a part of the list.
+const MAX_REFERENCES: usize = 50;
+
 /// The groundwire MCP server: a shared handle to a language server that may
 /// still be starting.
 ///
@@ -123,15 +142,29 @@ impl GroundwireServer {
         &self,
         Parameters(params): Parameters<FindDefinitionParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        // Failures are returned as tool results marked as errors, not as protocol
-        // errors. A client shows the agent the text of a tool result, so it can
-        // fix the path, try again, or report why the language server is down. A
-        // protocol error is usually shown as an opaque failure of the tool itself.
-        let result = match self.definition(&params).await {
-            Ok(answer) => CallToolResult::success(vec![ContentBlock::text(answer)]),
-            Err(problem) => CallToolResult::error(vec![ContentBlock::text(problem)]),
-        };
-        Ok(result)
+        Ok(tool_result(self.definition(&params).await))
+    }
+
+    #[tool(
+        description = "Find every use of the symbol at a file position, across the workspace. Returns the total and each reference as file:line:column followed by that line of source. Read-only.",
+        annotations(read_only_hint = true)
+    )]
+    async fn find_references(
+        &self,
+        Parameters(params): Parameters<FindReferencesParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(tool_result(self.references(&params).await))
+    }
+}
+
+/// Failures are returned as tool results marked as errors, not as protocol
+/// errors. A client shows the agent the text of a tool result, so it can fix the
+/// path, try again, or report why the language server is down. A protocol error
+/// is usually shown as an opaque failure of the tool itself.
+fn tool_result(outcome: Result<String, String>) -> CallToolResult {
+    match outcome {
+        Ok(answer) => CallToolResult::success(vec![ContentBlock::text(answer)]),
+        Err(problem) => CallToolResult::error(vec![ContentBlock::text(problem)]),
     }
 }
 
@@ -160,6 +193,55 @@ impl GroundwireServer {
             lines.push(render_location(&self.root, location, &mut sources).await);
         }
         Ok(lines.join("\n"))
+    }
+
+    /// The answer to a `find_references` call, or a message for the caller that
+    /// says what went wrong.
+    async fn references(&self, params: &FindReferencesParams) -> Result<String, String> {
+        let result = self
+            .query(
+                "textDocument/references",
+                &params.file_path,
+                params.line,
+                params.character,
+                json!({ "context": { "includeDeclaration": params.include_declaration } }),
+            )
+            .await?;
+
+        let mut found = locations(&result);
+        if found.is_empty() {
+            return Ok("No references found at that position.".to_owned());
+        }
+        // The server's order is not specified. Sorting by file and position makes
+        // the list readable and makes the part kept by the cap the same every time.
+        found.sort_by_key(|location| position_key(location));
+
+        let mut sources = SourceLines::default();
+        let mut lines = vec![references_heading(found.len())];
+        for location in found.into_iter().take(MAX_REFERENCES) {
+            lines.push(render_location(&self.root, location, &mut sources).await);
+        }
+        Ok(lines.join("\n"))
+    }
+}
+
+/// File, then line, then column.
+fn position_key(location: &Value) -> (&str, u64, u64) {
+    let start = &location["range"]["start"];
+    (
+        location["uri"].as_str().unwrap_or(""),
+        start["line"].as_u64().unwrap_or(0),
+        start["character"].as_u64().unwrap_or(0),
+    )
+}
+
+/// The first line of a `find_references` result: how many there are, and whether
+/// the list below it is complete.
+fn references_heading(total: usize) -> String {
+    match total {
+        1 => "1 reference:".to_owned(),
+        n if n <= MAX_REFERENCES => format!("{n} references:"),
+        n => format!("{n} references, showing the first {MAX_REFERENCES}:"),
     }
 }
 
@@ -315,8 +397,9 @@ impl ServerHandler for GroundwireServer {
         info.server_info = Implementation::new("groundwire", env!("CARGO_PKG_VERSION"));
         info.instructions = Some(
             "Semantic code navigation backed by a real language server. \
-             Use find_definition to resolve where a symbol is defined, \
-             instead of grepping for its name."
+             Use find_definition to resolve where a symbol is defined and \
+             find_references to list where it is used, instead of grepping \
+             for its name."
                 .into(),
         );
         info.capabilities = ServerCapabilities::builder().enable_tools().build();
@@ -334,7 +417,8 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        MAX_SOURCE_CHARS, QueryLimit, SourceLines, locations, render_location, resolve_in_workspace,
+        MAX_REFERENCES, MAX_SOURCE_CHARS, QueryLimit, SourceLines, locations, position_key,
+        references_heading, render_location, resolve_in_workspace,
     };
     use crate::lsp::uri;
 
@@ -393,6 +477,52 @@ mod tests {
         assert_eq!(
             rendered,
             format!("src/lib.rs:1:1: {}", "x".repeat(MAX_SOURCE_CHARS))
+        );
+    }
+
+    #[test]
+    fn references_heading_says_when_the_list_is_cut_short() {
+        assert_eq!(references_heading(1), "1 reference:");
+        assert_eq!(references_heading(7), "7 references:");
+        assert_eq!(
+            references_heading(MAX_REFERENCES),
+            format!("{MAX_REFERENCES} references:")
+        );
+        assert_eq!(
+            references_heading(MAX_REFERENCES + 1),
+            format!(
+                "{} references, showing the first {MAX_REFERENCES}:",
+                MAX_REFERENCES + 1
+            )
+        );
+    }
+
+    #[test]
+    fn references_sort_by_file_then_line_then_column() {
+        let at = |file: &str, line: u64, character: u64| {
+            json!({
+                "uri": format!("file:///w/{file}"),
+                "range": { "start": { "line": line, "character": character } }
+            })
+        };
+        let mut found = vec![
+            at("b.rs", 1, 0),
+            at("a.rs", 9, 4),
+            at("a.rs", 9, 2),
+            at("a.rs", 2, 7),
+        ];
+        found.sort_by_key(|location| {
+            let (file, line, column) = position_key(location);
+            (file.to_owned(), line, column)
+        });
+        assert_eq!(
+            found,
+            [
+                at("a.rs", 2, 7),
+                at("a.rs", 9, 2),
+                at("a.rs", 9, 4),
+                at("b.rs", 1, 0)
+            ]
         );
     }
 
