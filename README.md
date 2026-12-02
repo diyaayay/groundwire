@@ -28,7 +28,7 @@ Early. One tool works end to end, against rust-analyzer only.
 | `lsp::session` | Starts the server in the background, restarts it if it dies, hands out the connection |
 | `lsp::documents` | Keeps the server's copy of a queried file in step with disk |
 | `lsp::uri` | Paths to `file://` URIs and back |
-| `mcp::server` | `rmcp` server over stdio with one tool, `find_definition` |
+| `mcp::server` | `rmcp` server over stdio with one tool, `find_definition`, and a cap on concurrent queries |
 
 Not built yet:
 
@@ -74,6 +74,15 @@ straight away. If the server is alive but stuck, the request times out (60
 seconds by default) and is cancelled on the server. A tool call never hangs on
 a dead language server.
 
+**Load on the server is capped.** At most eight queries are with rust-analyzer
+at once. Further calls wait in arrival order for up to ten seconds, then get a
+"busy, try again" result. Queuing them here keeps the wait visible and bounded,
+where inside the language server it would be neither.
+
+**It stops cleanly.** When the agent disconnects, or on SIGINT or SIGTERM,
+rust-analyzer gets the LSP `shutdown` and `exit` sequence and five seconds to
+leave by itself before it is killed.
+
 **Failures are written for the agent.** A bad path, a server that is still
 starting and a failed query all come back as tool results with a plain message,
 not as protocol errors, because that is the text an agent actually gets to see.
@@ -103,7 +112,7 @@ loaded.
 
 ```text
 find_definition { file_path: "src/main.rs", line: 43, character: 19 }
-→ src/mcp/server.rs:52:12
+→ src/mcp/server.rs:99:12
 ```
 
 That call asks where `GroundwireServer`, used in `main.rs`, is defined, and
@@ -131,8 +140,8 @@ cargo test
 Most tests run the client against a scripted fake server over an in-memory
 pipe. They cover out-of-order responses, a server that dies or stops answering
 mid-request, replies to server requests, the readiness rules, document sync,
-callers waiting on a server that is still starting, and restarts after a
-crash. One end-to-end test starts the real binary, speaks MCP to it and resolves
+callers waiting on a server that is still starting, restarts after a crash,
+the query cap, and shutdown. One end-to-end test starts the real binary, speaks MCP to it and resolves
 a definition through rust-analyzer. It skips if rust-analyzer is not installed.
 
 CI runs `cargo fmt --check`, `cargo clippy -D warnings` and the tests, with
@@ -143,7 +152,7 @@ rust-analyzer installed so the end-to-end test runs.
 ```text
 src/
   lib.rs            crate docs
-  main.rs           serve MCP over stdio, start rust-analyzer in the background
+  main.rs           serve MCP over stdio, supervise rust-analyzer, stop on signals
   lsp/
     transport.rs    Content-Length framing
     client.rs       reader task, request correlation, timeouts, server requests
