@@ -15,15 +15,17 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-/// True if `rust-analyzer` can be executed. Used to skip rather than fail when the
-/// language server isn't installed.
+/// True if `rust-analyzer` runs and exits cleanly. Used to skip rather than fail
+/// when the language server isn't installed. The exit status matters: a rustup
+/// proxy for a component that isn't installed starts fine and then exits non-zero.
 fn rust_analyzer_available() -> bool {
     Command::new("rust-analyzer")
         .arg("--version")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .is_ok()
+        .map(|status| status.success())
+        .unwrap_or(false)
 }
 
 /// Zero-based `(line, character)` of the first occurrence of `needle`, with
