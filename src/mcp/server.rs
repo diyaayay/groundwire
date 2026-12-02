@@ -4,14 +4,14 @@
 //! and the macros below generate the routing, so this file only declares tools.
 //!
 //! The server answers the MCP handshake before the language server is ready. Each
-//! tool call asks the [`Session`] for the client and waits a bounded time for it.
+//! tool call asks the [`Session`] for the connection and waits a bounded time for
+//! it.
 //!
-//! Tool calls share one `Arc<Client>` with no mutex around it. That is sound
-//! because `Client::request` and `Client::notify` take `&self`, so concurrent
-//! calls share one language server and are told apart by request id.
+//! Tool calls share one connection with no mutex around it. That is sound because
+//! `Client::request` and `Client::notify` take `&self`, so concurrent calls share
+//! one language server and are told apart by request id.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
 
 use rmcp::handler::server::wrapper::Parameters;
@@ -20,7 +20,6 @@ use rmcp::{ErrorData, ServerHandler, schemars, tool, tool_handler, tool_router};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::lsp::documents::Documents;
 use crate::lsp::session::Session;
 use crate::lsp::uri;
 
@@ -52,17 +51,12 @@ pub struct FindDefinitionParams {
 #[derive(Clone)]
 pub struct GroundwireServer {
     session: Session,
-    documents: Arc<Documents>,
     root: PathBuf,
 }
 
 impl GroundwireServer {
     pub fn new(session: Session, root: PathBuf) -> Self {
-        Self {
-            session,
-            documents: Arc::new(Documents::new()),
-            root,
-        }
+        Self { session, root }
     }
 }
 
@@ -86,8 +80,8 @@ impl GroundwireServer {
 
         // A tool-level error, not a protocol error: the agent is shown this text
         // and can act on it, by retrying or by reporting why startup failed.
-        let client = match self.session.client(READY_WAIT).await {
-            Ok(client) => client,
+        let connection = match self.session.connection(READY_WAIT).await {
+            Ok(connection) => connection,
             Err(not_ready) => {
                 let message = ContentBlock::text(not_ready.to_string());
                 return Ok(CallToolResult::error(vec![message]));
@@ -95,15 +89,17 @@ impl GroundwireServer {
         };
 
         // The file may have been edited since it was indexed or last queried.
-        self.documents
-            .sync(&client, &file_uri, &source)
+        connection
+            .documents
+            .sync(&connection.client, &file_uri, &source)
             .await
             .map_err(|e| {
                 ErrorData::internal_error(format!("could not sync the file: {e:#}"), None)
             })?;
 
         // The tool takes 1-based coordinates; LSP positions are zero-based.
-        let result = client
+        let result = connection
+            .client
             .request(
                 "textDocument/definition",
                 json!({

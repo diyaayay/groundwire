@@ -2,8 +2,9 @@
 //!
 //! Loading a workspace takes as long as the workspace is big, sometimes minutes.
 //! Whoever serves requests should not have to wait for that before it can answer
-//! at all. So startup runs as a task, and callers ask the session for the client
-//! at the moment they need it, with a limit on how long they are willing to wait.
+//! at all. So startup runs as a task, and callers ask the session for the
+//! connection at the moment they need it, with a limit on how long they are
+//! willing to wait.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,15 +15,25 @@ use tokio::sync::watch;
 use tokio::time::timeout;
 
 use crate::lsp::client::Client;
+use crate::lsp::documents::Documents;
+
+/// One running language server, with the record of what has been opened on it.
+///
+/// The two belong together: a document is open on a particular server process,
+/// so a new process has to start from an empty record.
+pub struct Connection {
+    pub client: Client,
+    pub documents: Documents,
+}
 
 #[derive(Clone)]
 enum State {
     Starting,
-    Ready(Arc<Client>),
+    Ready(Arc<Connection>),
     Failed(String),
 }
 
-/// Why a caller did not get a client.
+/// Why a caller did not get a connection.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum NotReady {
     /// Worth retrying: startup is still in progress.
@@ -53,7 +64,10 @@ impl Session {
 
         tokio::spawn(async move {
             let outcome = match startup.await {
-                Ok(client) => State::Ready(Arc::new(client)),
+                Ok(client) => State::Ready(Arc::new(Connection {
+                    client,
+                    documents: Documents::new(),
+                })),
                 Err(error) => {
                     let reason = format!("{error:#}");
                     tracing::error!(%reason, "language server failed to start");
@@ -67,8 +81,8 @@ impl Session {
         Self { state }
     }
 
-    /// The client, waiting up to `wait` for startup to finish.
-    pub async fn client(&self, wait: Duration) -> Result<Arc<Client>, NotReady> {
+    /// The connection, waiting up to `wait` for startup to finish.
+    pub async fn connection(&self, wait: Duration) -> Result<Arc<Connection>, NotReady> {
         // Waiting needs `&mut`, and callers share the session through `&self`.
         let mut state = self.state.clone();
 
@@ -80,7 +94,7 @@ impl Session {
                 "the startup task ended unexpectedly".to_owned(),
             )),
             Ok(Ok(state)) => match &*state {
-                State::Ready(client) => Ok(client.clone()),
+                State::Ready(connection) => Ok(connection.clone()),
                 State::Failed(reason) => Err(NotReady::Failed(reason.clone())),
                 State::Starting => Err(NotReady::StillStarting(wait)),
             },
@@ -105,9 +119,9 @@ mod tests {
     #[tokio::test]
     async fn caller_gets_the_client_once_startup_has_finished() {
         let session = Session::start(async { Ok(connect().0) });
-        assert!(session.client(LIMIT).await.is_ok());
+        assert!(session.connection(LIMIT).await.is_ok());
         // A later caller sees the same settled state without waiting.
-        assert!(session.client(Duration::ZERO).await.is_ok());
+        assert!(session.connection(Duration::ZERO).await.is_ok());
     }
 
     #[tokio::test]
@@ -120,10 +134,10 @@ mod tests {
 
         let waiting = tokio::spawn({
             let session = session.clone();
-            async move { session.client(LIMIT).await }
+            async move { session.connection(LIMIT).await }
         });
         assert_eq!(
-            session.client(BRIEFLY).await.err(),
+            session.connection(BRIEFLY).await.err(),
             Some(NotReady::StillStarting(BRIEFLY))
         );
 
@@ -135,7 +149,7 @@ mod tests {
     async fn caller_gives_up_after_its_wait_while_startup_continues() {
         let session = Session::start(pending());
 
-        let error = session.client(BRIEFLY).await.err().unwrap();
+        let error = session.connection(BRIEFLY).await.err().unwrap();
         assert_eq!(error, NotReady::StillStarting(BRIEFLY));
         assert!(error.to_string().contains("try again"), "{error}");
     }
@@ -147,7 +161,7 @@ mod tests {
         });
 
         for _ in 0..2 {
-            let error = session.client(LIMIT).await.err().unwrap();
+            let error = session.connection(LIMIT).await.err().unwrap();
             assert_eq!(
                 error,
                 NotReady::Failed("could not load workspace: no Cargo.toml".to_owned())
@@ -159,7 +173,7 @@ mod tests {
     async fn panic_during_startup_is_a_failure_not_a_hang() {
         let session = Session::start(async { panic!("startup blew up") });
 
-        let error = session.client(LIMIT).await.err().unwrap();
+        let error = session.connection(LIMIT).await.err().unwrap();
         assert!(matches!(error, NotReady::Failed(_)), "{error}");
     }
 }
