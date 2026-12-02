@@ -93,8 +93,8 @@ the first calls may come back with "still starting" until the workspace has
 loaded.
 
 ```text
-find_definition { file_path: "src/main.rs", line: 45, character: 19 }
-→ src/mcp/server.rs:42:12
+find_definition { file_path: "src/main.rs", line: 37, character: 19 }
+→ src/mcp/server.rs:53:12
 ```
 
 That call asks where `GroundwireServer`, used in `main.rs`, is defined, and
