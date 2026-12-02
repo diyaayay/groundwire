@@ -137,11 +137,10 @@ find_references { file_path: "src/main.rs", line: 43, character: 19 }
 
 Pass `include_declaration: true` to list the declaration as well.
 
-![groundwire's find_definition called from the MCP Inspector, resolving a symbol to its definition across files](docs/demo_mcp.png)
+![groundwire's find_references called from the MCP Inspector, listing ten uses of a symbol across three files with the source line for each](docs/demo_mcp.png)
 
-*The same call in the [MCP Inspector](https://github.com/modelcontextprotocol/inspector).
-The screenshot is from an earlier commit, so its line numbers and output format
-differ from the example above.*
+*The `find_references` call above, run in the
+[MCP Inspector](https://github.com/modelcontextprotocol/inspector).*
 
 ### As examples
 
