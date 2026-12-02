@@ -31,7 +31,7 @@ use crate::lsp::uri;
 /// that tells it to try again.
 const READY_WAIT: Duration = Duration::from_secs(20);
 
-/// Arguments for [`GroundwireServer::find_definition`].
+/// Arguments for the `find_definition` tool.
 ///
 /// The field docs are published to the agent as parameter descriptions. `schemars`
 /// is rmcp's re-export so its version cannot drift from the one rmcp expects.
