@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use groundwire::lsp::client::Client;
-use groundwire::lsp::session::Session;
+use groundwire::lsp::session::{RestartPolicy, Session};
 use groundwire::lsp::{lifecycle, uri};
 use groundwire::mcp::GroundwireServer;
 use rmcp::ServiceExt;
@@ -30,9 +30,15 @@ async fn main() -> Result<()> {
 
     // Loading the workspace can take minutes. Serve MCP straight away and let
     // tool calls wait for the language server, so the agent's connection is not
-    // held up by it.
+    // held up by it. The session also restarts rust-analyzer if it dies.
     let root = std::env::current_dir()?;
-    let session = Session::start(start_rust_analyzer(root.clone()));
+    let session = Session::supervise(
+        {
+            let root = root.clone();
+            move || start_rust_analyzer(root.clone())
+        },
+        RestartPolicy::default(),
+    );
 
     let service = GroundwireServer::new(session, root).serve(stdio()).await?;
     service.waiting().await?;
