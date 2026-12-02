@@ -25,7 +25,7 @@ Early. One tool works end to end, against rust-analyzer only.
 | `lsp::transport` | `Content-Length` JSON-RPC framing over async byte streams |
 | `lsp::client` | Request/response correlation, timeouts, replies to server requests |
 | `lsp::lifecycle` | `initialize`, then wait until the server reports it is ready |
-| `lsp::session` | Runs startup in the background and hands out the client once it is ready |
+| `lsp::session` | Starts the server in the background, restarts it if it dies, hands out the connection |
 | `lsp::documents` | Keeps the server's copy of a queried file in step with disk |
 | `lsp::uri` | Paths to `file://` URIs and back |
 | `mcp::server` | `rmcp` server over stdio with one tool, `find_definition` |
@@ -36,8 +36,6 @@ Not built yet:
 - Other language servers. `rust-analyzer` is hardcoded as the command, and the
   preferred readiness signal is a rust-analyzer extension.
 - Richer output. `find_definition` returns `path:line:column` and no source text.
-- Restarting the language server if it dies. Calls fail cleanly until groundwire
-  itself is restarted.
 - Windows paths.
 
 ## Design
@@ -62,12 +60,23 @@ server that goes completely silent.
 **The agent is never kept waiting on startup.** The MCP handshake is answered
 at once while rust-analyzer loads in the background. A tool call that arrives
 early waits up to 20 seconds, then returns a "still starting, try again" result
-the agent can read and act on. If startup fails, every call returns the reason.
+the agent can read and act on.
+
+**A crashed server is replaced.** When rust-analyzer's connection closes,
+groundwire starts a new one and callers wait or are told to try again, the same
+as at first startup. Restarts back off from one second up to thirty. After five
+failures in a row it stops and every call returns the last reason. A server
+that dies within a minute of starting counts as a failure, so a crash loop ends
+instead of running forever.
 
 **A request always ends.** If the server exits, every request in flight fails
 straight away. If the server is alive but stuck, the request times out (60
 seconds by default) and is cancelled on the server. A tool call never hangs on
 a dead language server.
+
+**Failures are written for the agent.** A bad path, a server that is still
+starting and a failed query all come back as tool results with a plain message,
+not as protocol errors, because that is the text an agent actually gets to see.
 
 **The server gets its replies.** rust-analyzer sends its own requests for the
 whole session, for example before each progress report. They are answered in
@@ -93,8 +102,8 @@ the first calls may come back with "still starting" until the workspace has
 loaded.
 
 ```text
-find_definition { file_path: "src/main.rs", line: 37, character: 19 }
-→ src/mcp/server.rs:53:12
+find_definition { file_path: "src/main.rs", line: 43, character: 19 }
+→ src/mcp/server.rs:52:12
 ```
 
 That call asks where `GroundwireServer`, used in `main.rs`, is defined, and
@@ -122,7 +131,8 @@ cargo test
 Most tests run the client against a scripted fake server over an in-memory
 pipe. They cover out-of-order responses, a server that dies or stops answering
 mid-request, replies to server requests, the readiness rules, document sync,
-and callers waiting on a server that is still starting. One end-to-end test starts the real binary, speaks MCP to it and resolves
+callers waiting on a server that is still starting, and restarts after a
+crash. One end-to-end test starts the real binary, speaks MCP to it and resolves
 a definition through rust-analyzer. It skips if rust-analyzer is not installed.
 
 CI runs `cargo fmt --check`, `cargo clippy -D warnings` and the tests, with
@@ -138,7 +148,7 @@ src/
     transport.rs    Content-Length framing
     client.rs       reader task, request correlation, timeouts, server requests
     lifecycle.rs    initialize and readiness
-    session.rs      background startup, callers wait with a deadline
+    session.rs      background startup, restart on crash, callers wait with a deadline
     documents.rs    didOpen once, didChange after
     uri.rs          file:// URIs
     testing.rs      fake server for tests
