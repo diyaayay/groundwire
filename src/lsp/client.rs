@@ -23,18 +23,39 @@ use tokio::task::JoinHandle;
 
 use crate::lsp::transport::{read_message, write_message};
 
-/// Requests awaiting a response, keyed by id. Shared with the reader task.
-///
-/// A std mutex is enough because the lock is never held across an `.await`.
-type Pending = Arc<StdMutex<Waiters>>;
+/// Shared with the reader task. A std mutex is enough because the lock is never
+/// held across an `.await`.
+type Pending = Arc<StdMutex<PendingState>>;
 
-type Waiters = HashMap<i64, oneshot::Sender<Value>>;
+/// `closed` sits under the same lock as the map on purpose. Checking that the
+/// connection is up and registering a waiter are then one step, so a request can
+/// never park a waiter in a map that nobody will read again.
+#[derive(Default)]
+struct PendingState {
+    /// Set by the reader task on its way out. No response can arrive after this.
+    closed: bool,
+    /// Requests awaiting a response, keyed by id.
+    waiters: HashMap<i64, oneshot::Sender<Value>>,
+}
 
-/// Every critical section is a single map operation, so the map is still
+/// Every critical section is a single map operation, so the state is still
 /// consistent if a holder panicked. Recovering from poison keeps one panic from
 /// turning into a panic in every later request.
-fn lock(pending: &StdMutex<Waiters>) -> MutexGuard<'_, Waiters> {
+fn lock(pending: &StdMutex<PendingState>) -> MutexGuard<'_, PendingState> {
     pending.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Fails every waiting request when the reader task ends, however it ends. A
+/// dropped sender wakes its caller with an error. As a drop guard it also runs if
+/// the reader panics, where code after the loop would not.
+struct CloseOnExit(Pending);
+
+impl Drop for CloseOnExit {
+    fn drop(&mut self) {
+        let mut pending = lock(&self.0);
+        pending.closed = true;
+        pending.waiters.clear();
+    }
 }
 
 /// Boxed so the same `Client` runs over a child's stdin or an in-memory pipe.
@@ -99,7 +120,7 @@ impl Client {
         R: AsyncRead + Send + Unpin + 'static,
         W: AsyncWrite + Send + Unpin + 'static,
     {
-        let pending: Pending = Arc::new(StdMutex::new(HashMap::new()));
+        let pending: Pending = Arc::new(StdMutex::new(PendingState::default()));
 
         // Unbounded, so a slow consumer can never stall the reader. A stalled
         // reader would also stall every response.
@@ -128,7 +149,13 @@ impl Client {
 
         // Register before sending. Otherwise a fast server could answer before the
         // entry exists and the reader would drop the response as unmatched.
-        lock(&self.pending).insert(id, tx);
+        {
+            let mut pending = lock(&self.pending);
+            if pending.closed {
+                anyhow::bail!("language server connection is closed, cannot send {method}");
+            }
+            pending.waiters.insert(id, tx);
+        }
 
         let request = json!({
             "jsonrpc": "2.0",
@@ -143,12 +170,12 @@ impl Client {
             let mut writer = self.writer.lock().await;
             write_message(&mut *writer, &request)
                 .await
-                .context("failed to send request to language server")?;
+                .with_context(|| format!("failed to send {method} to language server"))?;
         }
 
-        let response = rx
-            .await
-            .context("language server connection closed before it responded")?;
+        let response = rx.await.with_context(|| {
+            format!("language server connection closed before it responded to {method}")
+        })?;
 
         if let Some(error) = response.get("error") {
             anyhow::bail!("language server returned an error: {error}");
@@ -226,6 +253,8 @@ async fn reader_loop<R>(
 ) where
     R: AsyncRead + Unpin,
 {
+    let _close = CloseOnExit(pending.clone());
+
     loop {
         match read_message(&mut reader).await {
             Ok(Some(message)) => {
@@ -236,7 +265,7 @@ async fn reader_loop<R>(
                 if is_response {
                     let id = message.get("id").and_then(Value::as_i64);
                     if let Some(id) = id
-                        && let Some(tx) = lock(&pending).remove(&id)
+                        && let Some(tx) = lock(&pending).waiters.remove(&id)
                     {
                         // A send error means the caller gave up waiting.
                         let _ = tx.send(message);
@@ -267,6 +296,7 @@ mod tests {
     use serde_json::json;
     use tokio::time::timeout;
 
+    use super::lock;
     use crate::lsp::testing::connect;
 
     const LIMIT: Duration = Duration::from_secs(5);
@@ -347,5 +377,45 @@ mod tests {
 
         let error = result.expect_err("expected an error").to_string();
         assert!(error.contains("no such method"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn in_flight_request_fails_when_the_server_goes_away() {
+        let (client, mut server) = connect();
+        let request = tokio::spawn(async move { client.request("slow", json!({})).await });
+
+        // Receiving the whole frame proves the waiter is registered and the write
+        // succeeded, so the error below can only come from the reader shutting down.
+        server.recv().await;
+        drop(server);
+
+        let outcome = timeout(LIMIT, request)
+            .await
+            .expect("request must not hang once the server is gone")
+            .expect("request task panicked");
+        let error = outcome.expect_err("expected an error").to_string();
+        assert!(error.contains("closed before it responded"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn request_after_the_reader_has_ended_fails_without_waiting() {
+        let (client, server) = connect();
+        drop(server);
+
+        timeout(LIMIT, async {
+            while !lock(&client.pending).closed {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("reader should notice the closed stream");
+
+        let error = client
+            .request("late", json!({}))
+            .await
+            .expect_err("expected an error")
+            .to_string();
+        assert!(error.contains("connection is closed"), "{error}");
+        assert!(lock(&client.pending).waiters.is_empty());
     }
 }
