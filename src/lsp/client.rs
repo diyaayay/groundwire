@@ -117,7 +117,7 @@ impl Client {
 
         let mut child = command
             .spawn()
-            .context("failed to spawn language server — is it installed and on PATH?")?;
+            .context("failed to start the language server (is it installed and on PATH?)")?;
 
         let stdin = child.stdin.take().context("child process had no stdin")?;
         let stdout = child.stdout.take().context("child process had no stdout")?;

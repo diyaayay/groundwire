@@ -24,7 +24,7 @@ async fn main() -> Result<()> {
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
-        .context("failed to spawn `rust-analyzer` — is it installed and on PATH?")?;
+        .context("failed to start `rust-analyzer` (is it installed and on PATH?)")?;
 
     let mut server_stdin = child.stdin.take().context("child had no stdin")?;
     let server_stdout = child.stdout.take().context("child had no stdout")?;
@@ -49,7 +49,7 @@ async fn main() -> Result<()> {
         }
     });
 
-    eprintln!("→ sending initialize …");
+    eprintln!("sending initialize");
     write_message(&mut server_stdin, &initialize)
         .await
         .context("failed to send initialize")?;
@@ -68,7 +68,7 @@ async fn main() -> Result<()> {
                     .get("method")
                     .and_then(Value::as_str)
                     .unwrap_or("(a response with a different id)");
-                eprintln!("… skipping server message: {kind}");
+                eprintln!("skipping server message: {kind}");
             }
             None => {
                 anyhow::bail!("rust-analyzer closed its output before replying to initialize");
@@ -76,7 +76,7 @@ async fn main() -> Result<()> {
         }
     }
 
-    eprintln!("✓ got initialize result — killing rust-analyzer");
+    eprintln!("got the initialize result, stopping rust-analyzer");
     child.kill().await.context("failed to stop rust-analyzer")?;
 
     Ok(())

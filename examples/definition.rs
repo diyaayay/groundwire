@@ -38,11 +38,11 @@ async fn main() -> Result<()> {
     );
 
     let mut client = Client::spawn(Command::new("rust-analyzer"))?;
-    eprintln!("… initializing rust-analyzer and waiting for indexing (no fixed sleep) …");
+    eprintln!("starting rust-analyzer and waiting until it reports ready");
     lifecycle::initialize(&mut client, &root_uri, Duration::from_secs(120))
         .await
         .context("server never became ready")?;
-    eprintln!("✓ server ready\n");
+    eprintln!("server ready\n");
 
     client
         .notify(
@@ -85,7 +85,7 @@ async fn main() -> Result<()> {
                     .to_string(),
                 None => location_uri.to_string(),
             };
-            println!("→ `write_message` is defined at:\n    {shown}:{l}:{c}");
+            println!("`write_message` is defined at:\n    {shown}:{l}:{c}");
         }
         None => {
             println!(

@@ -101,7 +101,7 @@ async fn termination_signal() -> &'static str {
 async fn start_rust_analyzer(root: PathBuf) -> Result<Client> {
     let root_uri = uri::from_path(&root)?;
 
-    tracing::info!("starting rust-analyzer and waiting for it to index the workspace…");
+    tracing::info!("starting rust-analyzer and waiting for it to load the workspace");
     let mut client = Client::spawn(Command::new("rust-analyzer"))?;
     lifecycle::initialize(&mut client, &root_uri, Duration::from_secs(120))
         .await
