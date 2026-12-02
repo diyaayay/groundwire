@@ -90,7 +90,10 @@ pub struct Client {
     notifications: Option<mpsc::UnboundedReceiver<Value>>,
 
     /// `None` when the connection was built from plain streams.
-    child: Option<Child>,
+    ///
+    /// Behind a mutex so the process can be stopped through `&self`, which is all
+    /// a shared client has.
+    child: Mutex<Option<Child>>,
 
     /// Held so the task lives as long as the `Client`. It ends on its own at EOF.
     _reader: JoinHandle<()>,
@@ -158,7 +161,7 @@ impl Client {
             next_id: AtomicI64::new(1),
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             notifications: Some(notif_rx),
-            child,
+            child: Mutex::new(child),
             _reader: reader,
             reader_alive,
         }
@@ -290,9 +293,43 @@ impl Client {
         }
     }
 
-    /// Terminate the language server process, if this client spawned one.
-    pub async fn kill(&mut self) -> Result<()> {
-        if let Some(child) = self.child.as_mut() {
+    /// Stop the server the way LSP prescribes: a `shutdown` request, then an
+    /// `exit` notification, after which the server ends its own process. That
+    /// gives it the chance to finish what it is doing and flush what it caches.
+    ///
+    /// If it has not gone within `grace` it is killed, and the error says so.
+    pub async fn shutdown(&self, grace: Duration) -> Result<()> {
+        let polite = async {
+            self.request("shutdown", Value::Null).await?;
+            self.notify("exit", Value::Null).await?;
+            self.closed().await;
+            anyhow::Ok(())
+        };
+        let outcome = match timeout(grace, polite).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(error.context("language server did not shut down cleanly")),
+            Err(_elapsed) => Err(anyhow::anyhow!(
+                "language server did not shut down within {grace:?}"
+            )),
+        };
+
+        if let Some(child) = self.child.lock().await.as_mut() {
+            // A server that closed its output has normally exited. Reap it, and
+            // kill it if it is somehow still running.
+            let exited = outcome.is_ok() && timeout(grace, child.wait()).await.is_ok();
+            if !exited {
+                child
+                    .kill()
+                    .await
+                    .context("failed to kill the language server")?;
+            }
+        }
+        outcome
+    }
+
+    /// Kill the language server process at once, if this client spawned one.
+    pub async fn kill(&self) -> Result<()> {
+        if let Some(child) = self.child.lock().await.as_mut() {
             child
                 .kill()
                 .await
@@ -505,6 +542,36 @@ mod tests {
             .expect("request task panicked");
         let error = outcome.expect_err("expected an error").to_string();
         assert!(error.contains("closed before it responded"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn shutdown_sends_shutdown_then_exit_and_waits_for_the_server_to_go() {
+        let (client, mut server) = connect();
+
+        let script = async {
+            let request = server.recv().await;
+            assert_eq!(request["method"], "shutdown");
+            server.reply(&request, json!(null)).await;
+
+            let notification = server.recv().await;
+            assert_eq!(notification["method"], "exit");
+            assert!(notification.get("id").is_none());
+            drop(server);
+        };
+        let (outcome, ()) = within(async { tokio::join!(client.shutdown(LIMIT), script) }).await;
+        outcome.expect("a server that follows the protocol shuts down cleanly");
+    }
+
+    #[tokio::test]
+    async fn shutdown_gives_up_on_a_server_that_does_not_answer() {
+        let (client, _server) = connect();
+
+        let grace = Duration::from_millis(50);
+        let error = within(client.shutdown(grace)).await.unwrap_err();
+        assert!(
+            error.to_string().contains("did not shut down within"),
+            "{error}"
+        );
     }
 
     #[tokio::test]

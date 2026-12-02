@@ -95,7 +95,7 @@ async fn main() -> Result<()> {
         }
     }
 
-    client.kill().await?;
+    client.shutdown(Duration::from_secs(5)).await?;
     Ok(())
 }
 
