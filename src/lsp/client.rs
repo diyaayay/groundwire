@@ -1,4 +1,4 @@
-//! An async JSON-RPC client over a language server's stdio.
+//! An async JSON-RPC client for a language server, normally over its stdio.
 //!
 //! A language server does not answer in lock-step. Responses can arrive out of
 //! order, and notifications and server-initiated requests are interleaved with
@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
-use tokio::io::BufReader;
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::io::{AsyncRead, AsyncWrite, BufReader};
+use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
@@ -28,12 +28,15 @@ use crate::lsp::transport::{read_message, write_message};
 /// A std mutex is enough because the lock is never held across an `.await`.
 type Pending = Arc<StdMutex<HashMap<i64, oneshot::Sender<Value>>>>;
 
+/// Boxed so the same `Client` runs over a child's stdin or an in-memory pipe.
+type Writer = Box<dyn AsyncWrite + Send + Unpin>;
+
 /// A live connection to a language server.
 pub struct Client {
     /// A tokio mutex, because the lock is held across the write's `.await` so two
     /// callers cannot interleave halves of a frame. It is also what lets `request`
     /// take `&self`, so one `Client` can serve many concurrent callers.
-    stdin: Mutex<ChildStdin>,
+    writer: Mutex<Writer>,
 
     pending: Pending,
 
@@ -42,7 +45,8 @@ pub struct Client {
     /// An `Option` so the stream can be handed to a background drainer.
     notifications: Option<mpsc::UnboundedReceiver<Value>>,
 
-    child: Child,
+    /// `None` when the connection was built from plain streams.
+    child: Option<Child>,
 
     /// Held so the task lives as long as the `Client`. It ends on its own at EOF.
     _reader: JoinHandle<()>,
@@ -67,6 +71,25 @@ impl Client {
         let stdin = child.stdin.take().context("child process had no stdin")?;
         let stdout = child.stdout.take().context("child process had no stdout")?;
 
+        Ok(Self::start(stdout, stdin, Some(child)))
+    }
+
+    /// Run the client over an existing pair of streams instead of a child process.
+    ///
+    /// This is what lets the tests script a fake server over an in-memory pipe.
+    pub fn from_streams<R, W>(reader: R, writer: W) -> Self
+    where
+        R: AsyncRead + Send + Unpin + 'static,
+        W: AsyncWrite + Send + Unpin + 'static,
+    {
+        Self::start(reader, writer, None)
+    }
+
+    fn start<R, W>(reader: R, writer: W, child: Option<Child>) -> Self
+    where
+        R: AsyncRead + Send + Unpin + 'static,
+        W: AsyncWrite + Send + Unpin + 'static,
+    {
         let pending: Pending = Arc::new(StdMutex::new(HashMap::new()));
 
         // Unbounded, so a slow consumer can never stall the reader. A stalled
@@ -74,19 +97,19 @@ impl Client {
         let (notif_tx, notif_rx) = mpsc::unbounded_channel();
 
         let reader = tokio::spawn(reader_loop(
-            BufReader::new(stdout),
+            BufReader::new(reader),
             pending.clone(),
             notif_tx,
         ));
 
-        Ok(Self {
-            stdin: Mutex::new(stdin),
+        Self {
+            writer: Mutex::new(Box::new(writer)),
             pending,
             next_id: AtomicI64::new(1),
             notifications: Some(notif_rx),
             child,
             _reader: reader,
-        })
+        }
     }
 
     /// Send a request and await its response.
@@ -108,8 +131,8 @@ impl Client {
         // The lock covers one frame only. Holding it until the response arrived
         // would limit the whole connection to one outstanding request.
         {
-            let mut stdin = self.stdin.lock().await;
-            write_message(&mut *stdin, &request)
+            let mut writer = self.writer.lock().await;
+            write_message(&mut *writer, &request)
                 .await
                 .context("failed to send request to language server")?;
         }
@@ -131,8 +154,8 @@ impl Client {
             "method": method,
             "params": params,
         });
-        let mut stdin = self.stdin.lock().await;
-        write_message(&mut *stdin, &notification)
+        let mut writer = self.writer.lock().await;
+        write_message(&mut *writer, &notification)
             .await
             .context("failed to send notification to language server")?;
         Ok(())
@@ -145,8 +168,8 @@ impl Client {
             "id": id,
             "result": result,
         });
-        let mut stdin = self.stdin.lock().await;
-        write_message(&mut *stdin, &response)
+        let mut writer = self.writer.lock().await;
+        write_message(&mut *writer, &response)
             .await
             .context("failed to send response to language server")?;
         Ok(())
@@ -173,23 +196,27 @@ impl Client {
         }
     }
 
-    /// Terminate the language server process.
+    /// Terminate the language server process, if this client spawned one.
     pub async fn kill(&mut self) -> Result<()> {
-        self.child
-            .kill()
-            .await
-            .context("failed to stop language server")?;
+        if let Some(child) = self.child.as_mut() {
+            child
+                .kill()
+                .await
+                .context("failed to stop language server")?;
+        }
         Ok(())
     }
 }
 
-/// The one task that owns stdout. It ends on EOF, on a read error, or once the
-/// `Client` (and with it the notification receiver) has been dropped.
-async fn reader_loop(
-    mut reader: BufReader<ChildStdout>,
+/// The one task that owns the read side. It ends on EOF, on a read error, or once
+/// the `Client` (and with it the notification receiver) has been dropped.
+async fn reader_loop<R>(
+    mut reader: BufReader<R>,
     pending: Pending,
     notifications: mpsc::UnboundedSender<Value>,
-) {
+) where
+    R: AsyncRead + Unpin,
+{
     loop {
         match read_message(&mut reader).await {
             Ok(Some(message)) => {
