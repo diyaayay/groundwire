@@ -168,9 +168,12 @@ impl Client {
         // would limit the whole connection to one outstanding request.
         {
             let mut writer = self.writer.lock().await;
-            write_message(&mut *writer, &request)
-                .await
-                .with_context(|| format!("failed to send {method} to language server"))?;
+            let sent = write_message(&mut *writer, &request).await;
+            if sent.is_err() {
+                // The request never left, so no response will come for this id.
+                lock(&self.pending).waiters.remove(&id);
+            }
+            sent.with_context(|| format!("failed to send {method} to language server"))?;
         }
 
         let response = rx.await.with_context(|| {
@@ -290,13 +293,17 @@ async fn reader_loop<R>(
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+    use std::pin::Pin;
     use std::sync::Arc;
+    use std::task::{Context as TaskContext, Poll};
     use std::time::Duration;
 
     use serde_json::json;
+    use tokio::io::AsyncWrite;
     use tokio::time::timeout;
 
-    use super::lock;
+    use super::{Client, lock};
     use crate::lsp::testing::connect;
 
     const LIMIT: Duration = Duration::from_secs(5);
@@ -416,6 +423,41 @@ mod tests {
             .expect_err("expected an error")
             .to_string();
         assert!(error.contains("connection is closed"), "{error}");
+        assert!(lock(&client.pending).waiters.is_empty());
+    }
+
+    struct BrokenWriter;
+
+    impl AsyncWrite for BrokenWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut TaskContext<'_>,
+            _: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_send_does_not_leave_a_waiter_behind() {
+        // The read side stays open, so the reader is not what cleans up here.
+        let (_server_end, client_end) = tokio::io::duplex(64);
+        let client = Client::from_streams(client_end, BrokenWriter);
+
+        let error = client
+            .request("unsendable", json!({}))
+            .await
+            .expect_err("expected an error")
+            .to_string();
+        assert!(error.contains("failed to send unsendable"), "{error}");
         assert!(lock(&client.pending).waiters.is_empty());
     }
 }
