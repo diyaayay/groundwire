@@ -93,63 +93,119 @@ pub struct Session {
     /// A watch channel, because any number of callers may be waiting at once and a
     /// caller that arrives late still has to see the current state.
     state: watch::Receiver<State>,
+    /// Carries the grace period of a requested shutdown to the supervising task.
+    stop: Arc<watch::Sender<Option<Duration>>>,
+}
+
+/// Grace period for the language server when every `Session` is dropped without
+/// an explicit shutdown.
+const ABANDONED_GRACE: Duration = Duration::from_secs(5);
+
+/// Keep one language server running: launch it, wait for its connection to
+/// close, and launch a replacement. Returns only after giving up, or once every
+/// `Session` is gone.
+async fn keep_running<L, F>(mut launch: L, policy: RestartPolicy, sender: &watch::Sender<State>)
+where
+    L: FnMut() -> F,
+    F: Future<Output = Result<Client>>,
+{
+    let mut failures = 0u32;
+
+    loop {
+        let reason = match launch().await {
+            Ok(client) => {
+                let connection = Arc::new(Connection {
+                    client,
+                    documents: Documents::new(),
+                });
+                let ready_since = Instant::now();
+                // An error means every `Session` is gone: nobody is left to serve.
+                if sender.send(State::Ready(connection.clone())).is_err() {
+                    return;
+                }
+
+                connection.client.closed().await;
+                if ready_since.elapsed() >= policy.stable_after {
+                    failures = 0;
+                }
+                "the language server exited".to_owned()
+            }
+            Err(error) => format!("{error:#}"),
+        };
+
+        failures += 1;
+        if failures >= policy.max_failures {
+            tracing::error!(%reason, failures, "giving up on the language server");
+            let _ = sender.send(State::Failed(format!(
+                "gave up after {failures} failed attempts in a row, the last one: {reason}"
+            )));
+            return;
+        }
+
+        let delay = policy.backoff(failures);
+        tracing::warn!(%reason, failures, ?delay, "language server is down, restarting");
+        if sender.send(State::Starting).is_err() {
+            return;
+        }
+        sleep(delay).await;
+    }
 }
 
 impl Session {
     /// Launch the server with `launch`, relaunch it whenever its connection closes,
     /// and return at once.
-    pub fn supervise<L, F>(mut launch: L, policy: RestartPolicy) -> Self
+    pub fn supervise<L, F>(launch: L, policy: RestartPolicy) -> Self
     where
         L: FnMut() -> F + Send + 'static,
         F: Future<Output = Result<Client>> + Send,
     {
         let (sender, state) = watch::channel(State::Starting);
+        let (stop, mut stop_requested) = watch::channel(None);
 
         tokio::spawn(async move {
-            let mut failures = 0u32;
-
-            loop {
-                let reason = match launch().await {
-                    Ok(client) => {
-                        let connection = Arc::new(Connection {
-                            client,
-                            documents: Documents::new(),
-                        });
-                        let ready_since = Instant::now();
-                        // An error means every `Session` is gone: nobody is left
-                        // to serve, so stop supervising.
-                        if sender.send(State::Ready(connection.clone())).is_err() {
-                            return;
-                        }
-
-                        connection.client.closed().await;
-                        if ready_since.elapsed() >= policy.stable_after {
-                            failures = 0;
-                        }
-                        "the language server exited".to_owned()
-                    }
-                    Err(error) => format!("{error:#}"),
-                };
-
-                failures += 1;
-                if failures >= policy.max_failures {
-                    tracing::error!(%reason, failures, "giving up on the language server");
-                    let _ = sender.send(State::Failed(format!(
-                        "gave up after {failures} failed attempts in a row, the last one: {reason}"
-                    )));
-                    return;
+            // The block ends the supervising future before shutdown begins, so a
+            // launch or a restart in progress is abandoned and cannot race with it.
+            let grace = {
+                let supervising = keep_running(launch, policy, &sender);
+                tokio::pin!(supervising);
+                tokio::select! {
+                    () = &mut supervising => return,
+                    requested = stop_requested.wait_for(Option::is_some) => match requested {
+                        Ok(grace) => grace.unwrap_or(ABANDONED_GRACE),
+                        // Every `Session` was dropped without asking for a shutdown.
+                        Err(_no_sessions) => ABANDONED_GRACE,
+                    },
                 }
+            };
 
-                let delay = policy.backoff(failures);
-                tracing::warn!(%reason, failures, ?delay, "language server is down, restarting");
-                if sender.send(State::Starting).is_err() {
-                    return;
-                }
-                sleep(delay).await;
+            let running = match &*sender.borrow() {
+                State::Ready(connection) => Some(connection.clone()),
+                State::Starting | State::Failed(_) => None,
+            };
+            let _ = sender.send(State::Failed("groundwire is shutting down".to_owned()));
+
+            if let Some(connection) = running
+                && let Err(error) = connection.client.shutdown(grace).await
+            {
+                tracing::warn!(error = %format!("{error:#}"), "language server was killed");
             }
         });
 
-        Self { state }
+        Self {
+            state,
+            stop: Arc::new(stop),
+        }
+    }
+
+    /// Stop supervising and shut the language server down, giving it up to
+    /// `grace` to exit by itself. Returns once the server is gone. Calls made
+    /// afterwards are told that groundwire is shutting down.
+    pub async fn shutdown(&self, grace: Duration) {
+        self.stop.send_replace(Some(grace));
+
+        // The supervising task drops its sender when it has finished.
+        let mut state = self.state.clone();
+        while state.changed().await.is_ok() {}
     }
 
     /// The connection, waiting up to `wait` for the server to be ready.
@@ -454,6 +510,64 @@ mod tests {
         .expect("the session never gave up");
         assert!(reason.contains("the language server exited"), "{reason}");
         assert_eq!(launches.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn shutdown_stops_the_server_politely_and_does_not_restart_it() {
+        let (launch, mut servers, launches) = fake_launcher();
+        let session = Session::supervise(launch, QUICK);
+        session.connection(LIMIT).await.ok().unwrap();
+
+        let mut server = servers.recv().await.unwrap();
+        let script = async {
+            let request = server.recv().await;
+            assert_eq!(request["method"], "shutdown");
+            server.reply(&request, serde_json::Value::Null).await;
+            assert_eq!(server.recv().await["method"], "exit");
+            drop(server);
+        };
+        let ((), ()) = timeout(LIMIT, async {
+            tokio::join!(session.shutdown(LIMIT), script)
+        })
+        .await
+        .expect("shutdown did not finish");
+
+        // Long enough for a restart to have happened, had one been attempted.
+        sleep(Duration::from_millis(30)).await;
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
+
+        let error = session.connection(LIMIT).await.err().unwrap();
+        assert_eq!(
+            error,
+            NotReady::Failed("groundwire is shutting down".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_does_not_wait_forever_for_a_server_that_ignores_it() {
+        let (launch, mut servers, _launches) = fake_launcher();
+        let session = Session::supervise(launch, QUICK);
+        session.connection(LIMIT).await.ok().unwrap();
+        let _silent_server = servers.recv().await.unwrap();
+
+        timeout(LIMIT, session.shutdown(BRIEFLY))
+            .await
+            .expect("shutdown hung on an unresponsive server");
+    }
+
+    #[tokio::test]
+    async fn shutdown_while_still_starting_abandons_the_launch() {
+        let session = Session::supervise(pending::<Result<Client>>, QUICK);
+
+        timeout(LIMIT, session.shutdown(BRIEFLY))
+            .await
+            .expect("shutdown hung on a launch in progress");
+
+        let error = session.connection(LIMIT).await.err().unwrap();
+        assert_eq!(
+            error,
+            NotReady::Failed("groundwire is shutting down".to_owned())
+        );
     }
 
     #[tokio::test]
