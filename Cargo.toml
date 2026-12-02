@@ -2,7 +2,7 @@
 name = "groundwire"
 version = "0.1.0"
 edition = "2024"
-description = "A correctness-first, token-efficient LSP-to-MCP bridge that gives coding agents semantic code navigation."
+description = "An LSP to MCP bridge that gives coding agents semantic code navigation through a real language server."
 repository = "https://github.com/diyaayay/groundwire"
 license = "MIT OR Apache-2.0"
 readme = "README.md"
