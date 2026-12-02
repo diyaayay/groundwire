@@ -70,32 +70,39 @@ impl GroundwireServer {
         &self,
         Parameters(params): Parameters<FindDefinitionParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let absolute = resolve_in_workspace(&self.root, &params.file_path)
-            .map_err(|message| ErrorData::invalid_params(message, None))?;
-        let source = std::fs::read_to_string(&absolute).map_err(|e| {
-            ErrorData::invalid_params(format!("cannot read {}: {e}", params.file_path), None)
-        })?;
-        let file_uri = uri::from_path(&absolute)
-            .map_err(|e| ErrorData::invalid_params(format!("{e:#}"), None))?;
-
-        // A tool-level error, not a protocol error: the agent is shown this text
-        // and can act on it, by retrying or by reporting why startup failed.
-        let connection = match self.session.connection(READY_WAIT).await {
-            Ok(connection) => connection,
-            Err(not_ready) => {
-                let message = ContentBlock::text(not_ready.to_string());
-                return Ok(CallToolResult::error(vec![message]));
-            }
+        // Failures are returned as tool results marked as errors, not as protocol
+        // errors. A client shows the agent the text of a tool result, so it can
+        // fix the path, try again, or report why the language server is down. A
+        // protocol error is usually shown as an opaque failure of the tool itself.
+        let result = match self.definition(&params).await {
+            Ok(answer) => CallToolResult::success(vec![ContentBlock::text(answer)]),
+            Err(problem) => CallToolResult::error(vec![ContentBlock::text(problem)]),
         };
+        Ok(result)
+    }
+}
+
+impl GroundwireServer {
+    /// The answer to a `find_definition` call, or a message for the caller that
+    /// says what went wrong.
+    async fn definition(&self, params: &FindDefinitionParams) -> Result<String, String> {
+        let absolute = resolve_in_workspace(&self.root, &params.file_path)?;
+        let source = std::fs::read_to_string(&absolute)
+            .map_err(|e| format!("cannot read {}: {e}", params.file_path))?;
+        let file_uri = uri::from_path(&absolute).map_err(|e| format!("{e:#}"))?;
+
+        let connection = self
+            .session
+            .connection(READY_WAIT)
+            .await
+            .map_err(|not_ready| not_ready.to_string())?;
 
         // The file may have been edited since it was indexed or last queried.
         connection
             .documents
             .sync(&connection.client, &file_uri, &source)
             .await
-            .map_err(|e| {
-                ErrorData::internal_error(format!("could not sync the file: {e:#}"), None)
-            })?;
+            .map_err(|e| format!("could not send the file to the language server: {e:#}"))?;
 
         // The tool takes 1-based coordinates; LSP positions are zero-based.
         let result = connection
@@ -111,19 +118,14 @@ impl GroundwireServer {
                 }),
             )
             .await
-            .map_err(|e| {
-                ErrorData::internal_error(format!("definition query failed: {e}"), None)
-            })?;
+            .map_err(|e| format!("definition query failed: {e:#}"))?;
 
-        let answer = match first_location(&result) {
+        Ok(match first_location(&result) {
             Some(location) => self.render_location(location),
             None => "No definition found at that position.".to_string(),
-        };
-        Ok(CallToolResult::success(vec![ContentBlock::text(answer)]))
+        })
     }
-}
 
-impl GroundwireServer {
     /// Render an LSP `Location` as `path:line:col`, relative to the workspace root
     /// when the path is inside it.
     fn render_location(&self, location: &Value) -> String {
