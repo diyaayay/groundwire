@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -20,6 +21,7 @@ use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
+use tokio::time::timeout;
 
 use crate::lsp::transport::{read_message, write_message};
 
@@ -58,6 +60,10 @@ impl Drop for CloseOnExit {
     }
 }
 
+/// Long enough for a cold query on a large workspace, short enough that a stuck
+/// server surfaces as an error while the agent is still waiting on the tool call.
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Boxed so the same `Client` runs over a child's stdin or an in-memory pipe.
 type Writer = Box<dyn AsyncWrite + Send + Unpin>;
 
@@ -71,6 +77,8 @@ pub struct Client {
     pending: Pending,
 
     next_id: AtomicI64,
+
+    request_timeout: Duration,
 
     /// An `Option` so the stream can be handed to a background drainer.
     notifications: Option<mpsc::UnboundedReceiver<Value>>,
@@ -136,13 +144,22 @@ impl Client {
             writer: Mutex::new(Box::new(writer)),
             pending,
             next_id: AtomicI64::new(1),
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
             notifications: Some(notif_rx),
             child,
             _reader: reader,
         }
     }
 
+    /// Change how long [`request`](Client::request) waits for a response.
+    pub fn set_request_timeout(&mut self, request_timeout: Duration) {
+        self.request_timeout = request_timeout;
+    }
+
     /// Send a request and await its response.
+    ///
+    /// Fails if the server returns an error, goes away, or does not answer within
+    /// the request timeout.
     pub async fn request(&self, method: &str, params: Value) -> Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
@@ -176,9 +193,19 @@ impl Client {
             sent.with_context(|| format!("failed to send {method} to language server"))?;
         }
 
-        let response = rx.await.with_context(|| {
-            format!("language server connection closed before it responded to {method}")
-        })?;
+        let response = match timeout(self.request_timeout, rx).await {
+            Ok(Ok(response)) => response,
+            Ok(Err(_reader_ended)) => {
+                anyhow::bail!("language server connection closed before it responded to {method}")
+            }
+            Err(_elapsed) => {
+                lock(&self.pending).waiters.remove(&id);
+                anyhow::bail!(
+                    "language server did not answer {method} within {:?}",
+                    self.request_timeout
+                )
+            }
+        };
 
         if let Some(error) = response.get("error") {
             anyhow::bail!("language server returned an error: {error}");
@@ -423,6 +450,19 @@ mod tests {
             .expect_err("expected an error")
             .to_string();
         assert!(error.contains("connection is closed"), "{error}");
+        assert!(lock(&client.pending).waiters.is_empty());
+    }
+
+    #[tokio::test]
+    async fn unanswered_request_times_out() {
+        let (mut client, _server) = connect();
+        client.set_request_timeout(Duration::from_millis(50));
+
+        let error = within(client.request("stuck", json!({})))
+            .await
+            .expect_err("expected a timeout")
+            .to_string();
+        assert!(error.contains("did not answer stuck"), "{error}");
         assert!(lock(&client.pending).waiters.is_empty());
     }
 
