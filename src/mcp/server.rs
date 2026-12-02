@@ -139,7 +139,8 @@ impl GroundwireServer {
     /// says what went wrong.
     async fn definition(&self, params: &FindDefinitionParams) -> Result<String, String> {
         let absolute = resolve_in_workspace(&self.root, &params.file_path)?;
-        let source = std::fs::read_to_string(&absolute)
+        let source = tokio::fs::read_to_string(&absolute)
+            .await
             .map_err(|e| format!("cannot read {}: {e}", params.file_path))?;
         let file_uri = uri::from_path(&absolute).map_err(|e| format!("{e:#}"))?;
 
