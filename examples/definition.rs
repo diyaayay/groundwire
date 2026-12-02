@@ -11,14 +11,14 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use groundwire::lsp::client::Client;
-use groundwire::lsp::lifecycle;
+use groundwire::lsp::{lifecycle, uri};
 use serde_json::{Value, json};
 use tokio::process::Command;
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let root = std::env::current_dir()?;
-    let root_uri = format!("file://{}", root.display());
+    let root_uri = uri::from_path(&root)?;
 
     // Found by searching the text, so the example survives edits to the file.
     let target_rel = "src/lsp/client.rs";
@@ -27,7 +27,7 @@ async fn main() -> Result<()> {
     let target_path = root.join(target_rel);
     let source = std::fs::read_to_string(&target_path)
         .with_context(|| format!("could not read {target_rel}"))?;
-    let file_uri = format!("file://{}", target_path.display());
+    let file_uri = uri::from_path(&target_path)?;
 
     let (line, character) = find_position(&source, needle)
         .with_context(|| format!("`{needle}` not found in {target_rel}"))?;
@@ -71,16 +71,20 @@ async fn main() -> Result<()> {
 
     match first_location(&result) {
         Some(location) => {
-            let uri = location["uri"].as_str().unwrap_or("<unknown>");
+            let location_uri = location["uri"].as_str().unwrap_or("<unknown>");
             let l = location["range"]["start"]["line"].as_u64().unwrap_or(0) + 1;
             let c = location["range"]["start"]["character"]
                 .as_u64()
                 .unwrap_or(0)
                 + 1;
-            let file = uri.strip_prefix("file://").unwrap_or(uri);
-            let shown = file
-                .strip_prefix(&format!("{}/", root.display()))
-                .unwrap_or(file);
+            let shown = match uri::to_path(location_uri) {
+                Some(path) => path
+                    .strip_prefix(&root)
+                    .unwrap_or(&path)
+                    .display()
+                    .to_string(),
+                None => location_uri.to_string(),
+            };
             println!("→ `write_message` is defined at:\n    {shown}:{l}:{c}");
         }
         None => {

@@ -7,9 +7,11 @@
 //! - [`transport`] frames JSON-RPC messages over a byte stream.
 //! - [`client`] correlates requests with responses and routes notifications.
 //! - [`lifecycle`] runs `initialize` and waits until the server is ready.
+//! - [`uri`] converts between local paths and `file://` URIs.
 
 pub mod client;
 pub mod lifecycle;
 #[cfg(test)]
 pub(crate) mod testing;
 pub mod transport;
+pub mod uri;

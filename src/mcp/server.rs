@@ -17,6 +17,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::lsp::client::Client;
+use crate::lsp::uri;
 
 /// Arguments for [`GroundwireServer::find_definition`].
 ///
@@ -62,7 +63,8 @@ impl GroundwireServer {
         let source = std::fs::read_to_string(&absolute).map_err(|e| {
             ErrorData::invalid_params(format!("cannot read {}: {e}", params.file_path), None)
         })?;
-        let file_uri = format!("file://{}", absolute.display());
+        let file_uri = uri::from_path(&absolute)
+            .map_err(|e| ErrorData::invalid_params(format!("{e:#}"), None))?;
 
         self.client
             .notify(
@@ -109,21 +111,23 @@ impl GroundwireServer {
     /// Render an LSP `Location` as `path:line:col`, relative to the workspace root
     /// when the path is inside it.
     fn render_location(&self, location: &Value) -> String {
-        let uri = location["uri"].as_str().unwrap_or("<unknown>");
+        let location_uri = location["uri"].as_str().unwrap_or("<unknown>");
         let line = location["range"]["start"]["line"].as_u64().unwrap_or(0) + 1;
         let column = location["range"]["start"]["character"]
             .as_u64()
             .unwrap_or(0)
             + 1;
 
-        let path = uri.strip_prefix("file://").unwrap_or(uri);
-        let relative = self
-            .root
-            .to_str()
-            .and_then(|root| path.strip_prefix(&format!("{root}/")))
-            .unwrap_or(path);
+        let shown = match uri::to_path(location_uri) {
+            Some(path) => path
+                .strip_prefix(&self.root)
+                .unwrap_or(&path)
+                .display()
+                .to_string(),
+            None => location_uri.to_string(),
+        };
 
-        format!("{relative}:{line}:{column}")
+        format!("{shown}:{line}:{column}")
     }
 }
 

@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use groundwire::lsp::client::Client;
-use groundwire::lsp::lifecycle;
+use groundwire::lsp::{lifecycle, uri};
 use groundwire::mcp::GroundwireServer;
 use rmcp::ServiceExt;
 use rmcp::transport::stdio;
@@ -30,7 +30,7 @@ async fn main() -> Result<()> {
     // Index once before serving, so tool calls never race the indexer. The cost is
     // that the MCP connection is not accepted until indexing finishes.
     let root = std::env::current_dir()?;
-    let root_uri = format!("file://{}", root.display());
+    let root_uri = uri::from_path(&root)?;
 
     tracing::info!("starting rust-analyzer and waiting for it to index the workspace…");
     let mut client = Client::spawn(Command::new("rust-analyzer"))?;

@@ -15,6 +15,7 @@ use tokio::io::BufReader;
 use tokio::process::Command;
 
 use groundwire::lsp::transport::{read_message, write_message};
+use groundwire::lsp::uri;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -31,7 +32,7 @@ async fn main() -> Result<()> {
     let mut reader = BufReader::new(server_stdout);
 
     let root_path = std::env::current_dir()?;
-    let root_uri = format!("file://{}", root_path.display());
+    let root_uri = uri::from_path(&root_path)?;
 
     let initialize = json!({
         "jsonrpc": "2.0",
