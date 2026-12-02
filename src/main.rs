@@ -4,6 +4,7 @@
 //! against a real language server. stdout carries the MCP JSON-RPC frames, so every
 //! log line goes to stderr.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,20 +31,25 @@ async fn main() -> Result<()> {
     // Index once before serving, so tool calls never race the indexer. The cost is
     // that the MCP connection is not accepted until indexing finishes.
     let root = std::env::current_dir()?;
-    let root_uri = uri::from_path(&root)?;
+    let client = Arc::new(start_rust_analyzer(&root).await?);
+
+    let service = GroundwireServer::new(client, root).serve(stdio()).await?;
+    service.waiting().await?;
+
+    Ok(())
+}
+
+/// Start rust-analyzer on `root` and return once it is ready for queries.
+async fn start_rust_analyzer(root: &Path) -> Result<Client> {
+    let root_uri = uri::from_path(root)?;
 
     tracing::info!("starting rust-analyzer and waiting for it to index the workspace…");
     let mut client = Client::spawn(Command::new("rust-analyzer"))?;
     lifecycle::initialize(&mut client, &root_uri, Duration::from_secs(120))
         .await
         .context("rust-analyzer never became ready")?;
-    tracing::info!("rust-analyzer ready — serving MCP");
+    tracing::info!("rust-analyzer ready");
 
     client.handle_messages_in_background();
-    let client = Arc::new(client);
-
-    let service = GroundwireServer::new(client, root).serve(stdio()).await?;
-    service.waiting().await?;
-
-    Ok(())
+    Ok(client)
 }
