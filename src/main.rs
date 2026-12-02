@@ -40,10 +40,61 @@ async fn main() -> Result<()> {
         RestartPolicy::default(),
     );
 
-    let service = GroundwireServer::new(session, root).serve(stdio()).await?;
-    service.waiting().await?;
+    let service = GroundwireServer::new(session.clone(), root)
+        .serve(stdio())
+        .await?;
 
-    Ok(())
+    // The agent closing the connection and a signal from whatever launched us
+    // both end the same way: rust-analyzer gets a chance to exit properly before
+    // the process goes.
+    let served = tokio::select! {
+        outcome = service.waiting() => Some(outcome.map(drop)),
+        signal = termination_signal() => {
+            tracing::info!(signal, "stopping");
+            None
+        }
+    };
+    session.shutdown(SHUTDOWN_GRACE).await;
+
+    match served {
+        Some(outcome) => outcome.context("the MCP connection ended with an error"),
+        // Stopped by a signal while stdin is still open. tokio reads stdin on a
+        // blocking thread, and the runtime waits for that thread when it is
+        // dropped, so returning from main would hang until the agent closed the
+        // pipe. Everything that needed an orderly stop has had one.
+        None => std::process::exit(0),
+    }
+}
+
+/// How long rust-analyzer gets to exit by itself before it is killed.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
+/// Resolves with the name of the first termination signal received.
+#[cfg(unix)]
+async fn termination_signal() -> &'static str {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let (Ok(mut interrupt), Ok(mut terminate)) = (
+        signal(SignalKind::interrupt()),
+        signal(SignalKind::terminate()),
+    ) else {
+        // Without handlers the default action still ends the process.
+        tracing::warn!("could not install signal handlers");
+        return std::future::pending().await;
+    };
+
+    tokio::select! {
+        _ = interrupt.recv() => "SIGINT",
+        _ = terminate.recv() => "SIGTERM",
+    }
+}
+
+#[cfg(not(unix))]
+async fn termination_signal() -> &'static str {
+    match tokio::signal::ctrl_c().await {
+        Ok(()) => "Ctrl-C",
+        Err(_) => std::future::pending().await,
+    }
 }
 
 /// Start rust-analyzer on `root` and return once it is ready for queries.
