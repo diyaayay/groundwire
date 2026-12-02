@@ -12,6 +12,7 @@
 //! one language server and are told apart by request id.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use rmcp::handler::server::wrapper::Parameters;
@@ -19,6 +20,8 @@ use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabiliti
 use rmcp::{ErrorData, ServerHandler, schemars, tool, tool_handler, tool_router};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::time::timeout;
 
 use crate::lsp::session::Session;
 use crate::lsp::uri;
@@ -29,6 +32,50 @@ use crate::lsp::uri;
 /// Otherwise the agent gives up first and never sees the "still starting" answer
 /// that tells it to try again.
 const READY_WAIT: Duration = Duration::from_secs(20);
+
+/// How many queries may be with the language server at once.
+///
+/// Past a handful in flight, extra queries only queue up inside the language
+/// server, where they cannot be timed out one by one or reported on. Holding them
+/// here keeps the wait visible and bounded. The number is a chosen default, not a
+/// measured optimum.
+const MAX_CONCURRENT_QUERIES: usize = 8;
+
+/// How long a call waits for a free slot before it is turned away.
+const QUEUE_WAIT: Duration = Duration::from_secs(10);
+
+/// A cap on concurrent queries, with a bounded wait for a free slot.
+#[derive(Clone)]
+struct QueryLimit {
+    slots: Arc<Semaphore>,
+    max: usize,
+    wait: Duration,
+}
+
+impl QueryLimit {
+    fn new(max: usize, wait: Duration) -> Self {
+        Self {
+            slots: Arc::new(Semaphore::new(max)),
+            max,
+            wait,
+        }
+    }
+
+    /// Wait for a free slot. The slot is given back when the permit is dropped.
+    /// Callers are served in the order they arrived.
+    async fn enter(&self) -> Result<SemaphorePermit<'_>, String> {
+        match timeout(self.wait, self.slots.acquire()).await {
+            Ok(Ok(permit)) => Ok(permit),
+            // The semaphore is never closed, so this is not expected to happen.
+            Ok(Err(_closed)) => Err("groundwire is not accepting queries".to_owned()),
+            Err(_elapsed) => Err(format!(
+                "groundwire is busy: {} queries are already running and no slot came free \
+                 within {:?}; try again shortly",
+                self.max, self.wait
+            )),
+        }
+    }
+}
 
 /// Arguments for the `find_definition` tool.
 ///
@@ -51,12 +98,17 @@ pub struct FindDefinitionParams {
 #[derive(Clone)]
 pub struct GroundwireServer {
     session: Session,
+    limit: QueryLimit,
     root: PathBuf,
 }
 
 impl GroundwireServer {
     pub fn new(session: Session, root: PathBuf) -> Self {
-        Self { session, root }
+        Self {
+            session,
+            limit: QueryLimit::new(MAX_CONCURRENT_QUERIES, QUEUE_WAIT),
+            root,
+        }
     }
 }
 
@@ -96,6 +148,10 @@ impl GroundwireServer {
             .connection(READY_WAIT)
             .await
             .map_err(|not_ready| not_ready.to_string())?;
+
+        // Taken after the connection is ready, so the cap measures load on the
+        // language server and not callers waiting for it to start.
+        let _slot = self.limit.enter().await?;
 
         // The file may have been edited since it was indexed or last queried.
         connection
@@ -202,7 +258,44 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
-    use super::resolve_in_workspace;
+    use std::time::Duration;
+
+    use super::{QueryLimit, resolve_in_workspace};
+
+    #[tokio::test]
+    async fn calls_beyond_the_limit_wait_and_are_then_turned_away() {
+        let limit = QueryLimit::new(2, Duration::from_millis(50));
+
+        let first = limit.enter().await.unwrap();
+        let _second = limit.enter().await.unwrap();
+
+        let refused = limit.enter().await.unwrap_err();
+        assert!(
+            refused.contains("busy: 2 queries are already running"),
+            "{refused}"
+        );
+        assert!(refused.contains("try again"), "{refused}");
+
+        // A finished call frees its slot for the next one.
+        drop(first);
+        assert!(limit.enter().await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn waiting_call_gets_the_slot_as_soon_as_one_is_free() {
+        let limit = QueryLimit::new(1, Duration::from_secs(5));
+        let held = limit.enter().await.unwrap();
+
+        let waiting = tokio::spawn({
+            let limit = limit.clone();
+            async move { limit.enter().await.map(|_slot| ()) }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!waiting.is_finished(), "got a slot while none was free");
+
+        drop(held);
+        assert_eq!(waiting.await.unwrap(), Ok(()));
+    }
 
     /// A scratch directory holding `workspace/src/lib.rs` and, next to the
     /// workspace, `outside/secret.rs`. Removed on drop.
