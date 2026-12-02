@@ -7,7 +7,7 @@
 //! `Client::request` and `Client::notify` take `&self`, so concurrent tool calls
 //! share one language server and are told apart by request id.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rmcp::handler::server::wrapper::Parameters;
@@ -65,7 +65,8 @@ impl GroundwireServer {
         &self,
         Parameters(params): Parameters<FindDefinitionParams>,
     ) -> Result<CallToolResult, ErrorData> {
-        let absolute = self.root.join(&params.file_path);
+        let absolute = resolve_in_workspace(&self.root, &params.file_path)
+            .map_err(|message| ErrorData::invalid_params(message, None))?;
         let source = std::fs::read_to_string(&absolute).map_err(|e| {
             ErrorData::invalid_params(format!("cannot read {}: {e}", params.file_path), None)
         })?;
@@ -130,6 +131,28 @@ impl GroundwireServer {
     }
 }
 
+/// Resolve a tool's `file_path` to a file under the workspace root.
+///
+/// The caller is an agent, and the file is read and its text sent to the language
+/// server, so the path is not trusted. The check is made on the canonical path,
+/// which means neither `..` nor a symlink can reach a file outside the workspace.
+fn resolve_in_workspace(root: &Path, file_path: &str) -> Result<PathBuf, String> {
+    let canonical_root = root
+        .canonicalize()
+        .map_err(|e| format!("cannot resolve the workspace root {}: {e}", root.display()))?;
+    let canonical = root
+        .join(file_path)
+        .canonicalize()
+        .map_err(|e| format!("cannot read {file_path}: {e}"))?;
+    let relative = canonical
+        .strip_prefix(&canonical_root)
+        .map_err(|_| format!("{file_path} is outside the workspace"))?;
+
+    // Rebuilt on the root as given, so the URI agrees with the one the language
+    // server was started with even when the root itself is behind a symlink.
+    Ok(root.join(relative))
+}
+
 /// A definition response is a single `Location`, an array of them, or `null`.
 fn first_location(result: &Value) -> Option<&Value> {
     match result {
@@ -153,5 +176,107 @@ impl ServerHandler for GroundwireServer {
         );
         info.capabilities = ServerCapabilities::builder().enable_tools().build();
         info
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use super::resolve_in_workspace;
+
+    /// A scratch directory holding `workspace/src/lib.rs` and, next to the
+    /// workspace, `outside/secret.rs`. Removed on drop.
+    struct Fixture {
+        base: PathBuf,
+        root: PathBuf,
+    }
+
+    impl Fixture {
+        fn new(name: &str) -> Self {
+            // The temp dir can sit behind a symlink. Resolving it first lets the
+            // tests compare against plain joined paths.
+            let base = std::env::temp_dir()
+                .canonicalize()
+                .unwrap()
+                .join(format!("groundwire-{}-{name}", std::process::id()));
+            let root = base.join("workspace");
+            fs::create_dir_all(root.join("src")).unwrap();
+            fs::create_dir_all(base.join("outside")).unwrap();
+            fs::write(root.join("src/lib.rs"), "").unwrap();
+            fs::write(base.join("outside/secret.rs"), "").unwrap();
+            Self { base, root }
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.base);
+        }
+    }
+
+    #[test]
+    fn relative_path_inside_the_workspace_resolves() {
+        let fixture = Fixture::new("inside");
+        assert_eq!(
+            resolve_in_workspace(&fixture.root, "src/lib.rs"),
+            Ok(fixture.root.join("src/lib.rs"))
+        );
+    }
+
+    #[test]
+    fn dot_dot_that_stays_inside_is_normalized() {
+        let fixture = Fixture::new("normalized");
+        assert_eq!(
+            resolve_in_workspace(&fixture.root, "src/../src/lib.rs"),
+            Ok(fixture.root.join("src/lib.rs"))
+        );
+    }
+
+    #[test]
+    fn absolute_path_inside_the_workspace_resolves() {
+        let fixture = Fixture::new("absolute-inside");
+        let absolute = fixture.root.join("src/lib.rs");
+        assert_eq!(
+            resolve_in_workspace(&fixture.root, absolute.to_str().unwrap()),
+            Ok(absolute)
+        );
+    }
+
+    #[test]
+    fn dot_dot_out_of_the_workspace_is_rejected() {
+        let fixture = Fixture::new("escape");
+        let error = resolve_in_workspace(&fixture.root, "../outside/secret.rs").unwrap_err();
+        assert!(error.contains("outside the workspace"), "{error}");
+    }
+
+    #[test]
+    fn absolute_path_outside_the_workspace_is_rejected() {
+        let fixture = Fixture::new("absolute-outside");
+        let outside = fixture.base.join("outside/secret.rs");
+        let error = resolve_in_workspace(&fixture.root, outside.to_str().unwrap()).unwrap_err();
+        assert!(error.contains("outside the workspace"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_out_of_the_workspace_is_rejected() {
+        let fixture = Fixture::new("symlink");
+        std::os::unix::fs::symlink(
+            fixture.base.join("outside/secret.rs"),
+            fixture.root.join("src/link.rs"),
+        )
+        .unwrap();
+
+        let error = resolve_in_workspace(&fixture.root, "src/link.rs").unwrap_err();
+        assert!(error.contains("outside the workspace"), "{error}");
+    }
+
+    #[test]
+    fn missing_file_reports_the_path_it_was_given() {
+        let fixture = Fixture::new("missing");
+        let error = resolve_in_workspace(&fixture.root, "src/nope.rs").unwrap_err();
+        assert!(error.contains("cannot read src/nope.rs"), "{error}");
     }
 }
